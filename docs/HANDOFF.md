@@ -163,19 +163,23 @@ only orientation for a new session.
 ## Pending measurements
 
 - Mainnet cold wallet load (Sparrow, cold, new wallet, Tor; pruned Core, LAN)
-  with 29.26.2/29.26.3, comparing `preset = "balanced"` (default) and `"fast"`;
-  decide whether the default preset changes. Use the UTC debug timestamps and
-  follow `conn=` and `wallet block:`. Do not clear a live node's cache to
-  test. The offline A/B (29.26.1 vs 29.26.2, 239 synthetic transactions) is in
+  with 0.1.1-alpha.1.0, comparing `preset = "balanced"` (default) and `"fast"`;
+  decide whether the default preset changes. Testnet4 is measured
+  (defaults 620-709 s, history prefetch 254-267 s, batches and 16 Tor streams
+  do not help, block-only is as fast and sends no txid):
+  [benchmarks/cold-load-pruned-core.md](benchmarks/cold-load-pruned-core.md).
+  Use the UTC debug timestamps and follow `conn=` and `wallet block:`. Do not
+  clear a live node's cache to test. The offline A/B (29.26.1 vs 29.26.2, 239
+  synthetic transactions) is in
   [benchmarks/provider-qualification.md](benchmarks/provider-qualification.md);
   the mainnet A/B remains pending.
 - AUD-198: capture the `doctor history <hash>` output of the 1.3M-row script
   on the owner's node and decide the cause before any repair.
 - AUD-199: decide whether the cheap per-txid path needs witness
   authentication (measurement, cache provenance and migration plan first).
-- AUD-130: schema v2 is implemented on the branch; measure the from-zero
-  index (size after compaction and IBD time) on testnet4/signet/mainnet
-  against v1 before releasing, and keep the >=35 % gate.
+- AUD-130: schema v2 shipped in 0.1.1-alpha.1.0. Testnet4 from-zero measured at
+  −24.0 % overall (history −37.8 %, occurrences −66.5 %), below the ≥35 % gate;
+  signet and mainnet from-zero runs are still pending.
 - AUD-129 cold-scan latency on HDD/SATA (prefix filters landed; mainnet
   latency not measured).
 

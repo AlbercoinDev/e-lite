@@ -601,6 +601,35 @@ cache alone does not reduce RAM. Never delete the data directory: the index,
 Core, TLS and the onion keys live there. `e-lite cache clear` only removes the
 rawtx cache and refuses any other path.
 
+### A pruned Core and the wallet's first load
+
+When the wallet's transactions are below Core's `pruneheight`, every
+`transaction.get` is an external recovery, and the first load is bounded by
+Tor. Measured on testnet4 with `prune_mib = 1` (see
+[benchmarks/cold-load-pruned-core.md](benchmarks/cold-load-pruned-core.md)):
+
+| Configuration | First load |
+|---|---:|
+| Defaults (txid first, no history prefetch) | 620-709 s |
+| `prefetch_history_blocks = 16` | 254 s |
+| `path = "block"` + `prefetch_history_blocks = 16` | 267 s, no txid leaves |
+| `advertise_electrumx_compat = true` (batches) | 261 s (no gain) |
+| `tor_streams = 16` | 296 s (Tor saturates) |
+
+For a pruned node, prefer whole-block recovery with history prefetch: it is as
+fast as the txid-first default and sends no wallet txid to public servers.
+
+```toml
+[rawtx]
+path = "block"
+prefetch_history_blocks = 16
+```
+
+Do not raise `tor_streams` above 8 on a home Tor: the governor allows it but
+downloads start aborting. The default 256-block prefetch window needs no
+change; it measures the same as 16 (it queues more jobs, not more traffic).
+
+
 ## Monitoring
 
 ```bash

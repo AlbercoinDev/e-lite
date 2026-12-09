@@ -222,7 +222,9 @@ decoy_sessions = "same_round"      # or "background" (one decoy wallet while rea
 sessions_total = 16                # cap (1-32), also limited by privacy.sessions.parallel
 jitter_ms = 50                     # random delay before a session (0-250)
 prefetch_history_blocks = 0        # blocks queued per history response; 0 = auto:
-                                   # block mode prefetches; txid mode only prefetches txids
+                                   # block mode prefetches; txid mode only prefetches txids.
+                                   # A pruned Core measured fastest with path = "block"
+                                   # plus 16 (docs/benchmarks/cold-load-pruned-core.md)
 p2p_blocks_per_peer = 3            # blocks in flight with one P2P peer (1-4)
 tor_streams = 8                    # open Tor streams at once (2-32): every race
                                    # attempt, Electrum session and Esplora-tx request
