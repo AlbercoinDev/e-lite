@@ -3,10 +3,10 @@
 #[cfg(test)]
 mod synth;
 
-use el_model::codec::SCHEMA_VERSION;
+use el_model::codec::{HISTORY_FLAG_SPENT, SCHEMA_VERSION};
 use el_model::{
     merkle_root, BlockRecord, Hash32, HistoryEffect, IndexedTip, Outpoint, ScriptHash, UndoCreated,
-    UndoHistory, UndoRecord, UndoSpent, UtxoValue, HEADER_LEN,
+    UndoRecord, UndoSpent, UtxoValue, HEADER_LEN,
 };
 use el_store::{Store, StoreError};
 use rocksdb::WriteBatch;
@@ -500,9 +500,11 @@ fn apply_inner(
         block_hash,
         ..Default::default()
     };
-    // script -> (received, spent, flags)
+    // script -> (received, spent, flags), reset per transaction
     let mut effects: HashMap<ScriptHash, HistoryEffect> =
         HashMap::with_capacity(txids.len().saturating_mul(2));
+    // script -> concatenated 6-byte entries for this block, in tx order
+    let mut history: HashMap<ScriptHash, Vec<u8>> = HashMap::new();
     // outputs created inside this very block (for undo de-duplication)
     let mut created_here: HashMap<Outpoint, ScriptHash> = HashMap::new();
     let mut drained: Vec<(ScriptHash, HistoryEffect)> = Vec::new();
@@ -590,23 +592,35 @@ fn apply_inner(
 
         drained.extend(effects.drain());
         drained.sort_by_key(|e| e.0);
+        let txnum = txnum_base + tx_pos as u64;
         for (script_hash, effect) in &drained {
             touched_scripts.insert(*script_hash);
-            store.put_history(batch, *script_hash, height, tx_pos, effect)?;
-            if store_undo {
-                undo.history.push(UndoHistory {
-                    script_hash: *script_hash,
-                    height,
-                    tx_pos,
-                });
-            }
+            let flags = if effect.spent_sat != 0 {
+                HISTORY_FLAG_SPENT
+            } else {
+                0
+            };
+            history
+                .entry(*script_hash)
+                .or_default()
+                .extend_from_slice(&el_model::codec::history_entry(txnum, flags)?);
         }
         drained.clear();
 
-        store.put_occurrence(batch, txid, height, tx_pos)?;
+        store.put_occurrence(batch, txid, txnum)?;
         if store_undo {
             undo.txids.push(txid);
         }
+    }
+
+    // One merge per touched script per block. RocksDB concatenates the
+    // operands in commit order, so the list stays sorted by txnum.
+    for (script, entries) in &history {
+        store.merge_history(batch, *script, entries)?;
+    }
+    if store_undo {
+        undo.history = history.keys().copied().collect();
+        undo.history.sort();
     }
 
     let rec = BlockRecord {
@@ -645,6 +659,10 @@ pub fn revert_block(store: &Store, height: u32, batch: &mut WriteBatch) -> Resul
     if undo.height != height {
         return err(format!("undo record height mismatch for {height}"));
     }
+    let rec = store
+        .get_block(height)?
+        .ok_or_else(|| IndexError::Message(format!("missing block {height}")))?;
+    let txnum_base = rec.txnum_base;
 
     for c in &undo.created {
         store.delete_utxo(batch, &c.outpoint, c.script_hash)?;
@@ -652,11 +670,13 @@ pub fn revert_block(store: &Store, height: u32, batch: &mut WriteBatch) -> Resul
     for s in &undo.spent {
         store.put_utxo(batch, &s.outpoint, &s.utxo)?;
     }
-    for h in &undo.history {
-        store.delete_history(batch, h.script_hash, h.height, h.tx_pos)?;
+    // The list is append-only and ordered: everything this block added is at
+    // or above its txnum base.
+    for script in &undo.history {
+        store.truncate_history_before(batch, *script, txnum_base)?;
     }
     for (pos, txid) in undo.txids.iter().enumerate() {
-        store.delete_occurrence(batch, *txid, height, pos as u32)?;
+        store.delete_occurrence(batch, *txid, txnum_base + pos as u64)?;
     }
     store.delete_block(batch, height)?;
     store.delete_undo(batch, height)?;

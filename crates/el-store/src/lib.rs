@@ -6,14 +6,14 @@
 
 use el_model::codec::{self, SCHEMA_VERSION};
 use el_model::{
-    BlockRecord, Chain, Hash32, HistoryEffect, IndexedTip, NetworkIdentity, Outpoint, ScriptHash,
-    UndoRecord, UtxoValue,
+    BlockRecord, Chain, Hash32, IndexedTip, NetworkIdentity, Outpoint, ScriptHash, UndoRecord,
+    UtxoValue,
 };
 use rocksdb::statistics::{Histogram, StatsLevel, Ticker};
 use rocksdb::{
     BlockBasedOptions, Cache, ColumnFamilyDescriptor, DBCompressionType, DBIteratorWithThreadMode,
-    Direction, IteratorMode, Options, ReadOptions, SliceTransform, WriteBatch, WriteBufferManager,
-    WriteOptions, DB,
+    Direction, IteratorMode, MergeOperands, Options, ReadOptions, SliceTransform, WriteBatch,
+    WriteBufferManager, WriteOptions, DB,
 };
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -22,6 +22,7 @@ use std::io;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::RwLock;
 use std::time::Instant;
 
 pub mod failpoints {
@@ -137,17 +138,80 @@ pub const CF_NAMES: [&str; 7] = [
     "undo",
 ];
 
-/// Families read only by a 32-byte prefix (script hash or txid). They get a
-/// fixed-prefix extractor so the bloom filter answers "this script has no
-/// rows in this SST" without a disk read (AUD-129): a wallet's gap-limit scan
-/// is mostly addresses that were never used. Keys are 40 (`history`,
-/// `tx_occurrences`) and 68 (`utxo_by_script`) bytes, all with the prefix in
-/// the first 32.
-pub const PREFIX_CFS: [&str; 3] = ["tx_occurrences", "history", "utxo_by_script"];
-pub const PREFIX_LEN: usize = 32;
+/// Families read by a prefix: the family and the prefix length. They get a
+/// fixed-prefix extractor so the bloom filter answers "this key has no rows in
+/// this SST" without a disk read (AUD-129). `history` is now a point lookup by
+/// the whole 32-byte script hash, so it uses the default whole-key filter.
+pub const PREFIX_CFS: [(&str, usize); 2] = [
+    ("tx_occurrences", codec::OCCURRENCE_PREFIX_LEN),
+    ("utxo_by_script", 32),
+];
 
-/// History rows of one script: (height, tx position, effect).
-pub type HistoryRows = Vec<(u32, u32, HistoryEffect)>;
+/// One confirmed history entry, with height and position resolved from
+/// `blkinfo` (schema v2 stores only the transaction number and the flags).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HistoryEntry {
+    pub height: u32,
+    pub tx_pos: u32,
+    pub spent: bool,
+    pub flags: u8,
+}
+
+/// History rows of one script, in transaction order.
+pub type HistoryRows = Vec<HistoryEntry>;
+
+/// Merge operator that appends history entries. Concatenation is associative,
+/// which is what `set_merge_operator_associative` needs.
+const HISTORY_MERGE_NAME: &str = "e-lite-history-v2";
+
+fn history_concat(
+    _key: &[u8],
+    existing: Option<&[u8]>,
+    operands: &MergeOperands,
+) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(existing.map_or(0, <[u8]>::len) + 6 * operands.len());
+    if let Some(value) = existing {
+        out.extend_from_slice(value);
+    }
+    for operand in operands {
+        out.extend_from_slice(operand);
+    }
+    Some(out)
+}
+
+/// `txnum -> (height, tx_pos)`: one base per block, loaded from the `blocks`
+/// family and kept in memory. A 40-bit transaction number is not enough to
+/// recover the block on its own.
+#[derive(Debug, Default)]
+struct BlkInfo {
+    bases: Vec<u64>,
+}
+
+impl BlkInfo {
+    fn push(&mut self, base: u64) {
+        self.bases.push(base);
+    }
+
+    fn truncate(&mut self, heights: usize) {
+        self.bases.truncate(heights);
+    }
+
+    fn locate(&self, txnum: u64) -> Option<(u32, u32)> {
+        if self.bases.is_empty() {
+            return None;
+        }
+        let idx = self.bases.partition_point(|base| *base <= txnum);
+        if idx == 0 {
+            return None;
+        }
+        let height = (idx - 1) as u32;
+        let pos = txnum.checked_sub(self.bases[idx - 1])?;
+        if pos > u32::MAX as u64 {
+            return None;
+        }
+        Some((height, pos as u32))
+    }
+}
 
 /// Rows of one script in the history family.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -155,16 +219,6 @@ pub struct HistoryCount {
     pub rows: u64,
     pub first_height: u32,
     pub last_height: u32,
-}
-
-impl HistoryCount {
-    fn add(&mut self, height: u32) {
-        if self.rows == 0 || height < self.first_height {
-            self.first_height = height;
-        }
-        self.last_height = self.last_height.max(height);
-        self.rows += 1;
-    }
 }
 
 /// Result of a full scan of the history family.
@@ -255,6 +309,9 @@ pub struct Store {
     /// The options handle with live statistics tickers/histograms (shared
     /// with the DB); kept so the debug log can query them at any time.
     rocksdb_opts: std::sync::Mutex<Options>,
+    /// `txnum_base` per block, loaded from `blocks` on open. Schema v2 stores
+    /// transaction numbers instead of heights; this is how they are resolved.
+    blkinfo: RwLock<BlkInfo>,
 }
 
 /// Tunables for the RocksDB instance. `Store::open` uses conservative
@@ -309,95 +366,214 @@ pub fn per_cf_write_buffer_bytes(
     ideal.max(1)
 }
 
-/// Rows of `script` in a history family (keys only).
-fn count_history(db: &DB, cf: &rocksdb::ColumnFamily, script: ScriptHash) -> Result<HistoryCount> {
-    let prefix = script.0.as_bytes();
-    let mut opts = ReadOptions::default();
-    opts.set_total_order_seek(true);
-    let mut count = HistoryCount::default();
-    for item in db.iterator_cf_opt(cf, opts, IteratorMode::From(prefix, Direction::Forward)) {
-        let (k, _) = item?;
-        if k.len() < PREFIX_LEN || &k[..PREFIX_LEN] != prefix {
-            break;
-        }
-        if k.len() != 40 {
-            continue;
-        }
-        let (_, height, _) = codec::parse_history_key(&k)?;
-        count.add(height);
+fn history_rows_of(value: &[u8]) -> Result<usize> {
+    if value.len() % codec::HISTORY_ENTRY_LEN != 0 {
+        return err("history value is not a multiple of 6 bytes");
     }
-    Ok(count)
+    Ok(value.len() / codec::HISTORY_ENTRY_LEN)
 }
 
-/// One pass over a history family. Keys are sorted by script, so each script
-/// is a run of consecutive keys and memory stays O(`top`).
-fn top_history(db: &DB, cf: &rocksdb::ColumnFamily, top: usize) -> Result<HistoryTop> {
+fn entry_txnum(value: &[u8], index: usize) -> Result<u64> {
+    let off = index * codec::HISTORY_ENTRY_LEN;
+    Ok(codec::parse_history_entry(&value[off..off + codec::HISTORY_ENTRY_LEN])?.0)
+}
+
+/// Rows of one script. Schema v2 keeps the whole list in one value, so this is
+/// a point read instead of a prefix scan.
+fn count_history(
+    db: &DB,
+    cf: &rocksdb::ColumnFamily,
+    script: ScriptHash,
+    info: &BlkInfo,
+) -> Result<HistoryCount> {
+    let Some(value) = db.get_cf(cf, codec::history_key(script))? else {
+        return Ok(HistoryCount::default());
+    };
+    let rows = history_rows_of(&value)?;
+    if rows == 0 {
+        return Ok(HistoryCount::default());
+    }
+    let first = info
+        .locate(entry_txnum(&value, 0)?)
+        .ok_or_else(|| StoreError("history txnum is outside the block index".into()))?;
+    let last = info
+        .locate(entry_txnum(&value, rows - 1)?)
+        .ok_or_else(|| StoreError("history txnum is outside the block index".into()))?;
+    Ok(HistoryCount {
+        rows: rows as u64,
+        first_height: first.0,
+        last_height: last.0,
+    })
+}
+
+/// One pass over the whole history family. One row per script means the scan
+/// visits scripts, not history entries; memory stays O(`top`).
+fn top_history(
+    db: &DB,
+    cf: &rocksdb::ColumnFamily,
+    top: usize,
+    info: &BlkInfo,
+) -> Result<HistoryTop> {
     let mut opts = ReadOptions::default();
     opts.set_total_order_seek(true);
     // A full scan must not evict the serving working set.
     opts.fill_cache(false);
     let mut out = HistoryTop::default();
-    let mut current: Option<(ScriptHash, HistoryCount)> = None;
-    let flush = |out: &mut HistoryTop, done: Option<(ScriptHash, HistoryCount)>| {
-        if let Some((script, count)) = done {
-            out.scripts += 1;
-            if top > 0
-                && (out.top.len() < top || out.top.last().is_some_and(|l| l.1.rows < count.rows))
-            {
-                out.top.push((script, count));
-                out.top.sort_by_key(|entry| std::cmp::Reverse(entry.1.rows));
-                out.top.truncate(top);
-            }
-        }
-    };
     for item in db.iterator_cf_opt(cf, opts, IteratorMode::Start) {
-        let (k, _) = item?;
-        if k.len() != 40 {
+        let (k, v) = item?;
+        if k.len() != 32 {
             out.malformed += 1;
             continue;
         }
-        let (script, height, _) = codec::parse_history_key(&k)?;
-        out.rows += 1;
-        match &mut current {
-            Some((s, count)) if *s == script => count.add(height),
-            _ => {
-                let mut count = HistoryCount::default();
-                count.add(height);
-                flush(&mut out, current.replace((script, count)));
-            }
+        let script = codec::parse_history_key(&k)?;
+        let Ok(rows) = history_rows_of(&v) else {
+            out.malformed += 1;
+            continue;
+        };
+        if rows == 0 {
+            out.malformed += 1;
+            continue;
+        }
+        let Ok(first) = entry_txnum(&v, 0).and_then(|t| {
+            info.locate(t)
+                .ok_or_else(|| StoreError("history txnum is outside the block index".into()))
+        }) else {
+            out.malformed += 1;
+            continue;
+        };
+        let Ok(last) = entry_txnum(&v, rows - 1).and_then(|t| {
+            info.locate(t)
+                .ok_or_else(|| StoreError("history txnum is outside the block index".into()))
+        }) else {
+            out.malformed += 1;
+            continue;
+        };
+        out.rows += rows as u64;
+        out.scripts += 1;
+        let count = HistoryCount {
+            rows: rows as u64,
+            first_height: first.0,
+            last_height: last.0,
+        };
+        if top > 0 && (out.top.len() < top || out.top.last().is_some_and(|l| l.1.rows < count.rows))
+        {
+            out.top.push((script, count));
+            out.top.sort_by_key(|entry| std::cmp::Reverse(entry.1.rows));
+            out.top.truncate(top);
         }
     }
-    flush(&mut out, current.take());
     Ok(out)
 }
 
-/// Read-only view of the history family for `e-lite doctor history`. It
-/// opens only that family, takes no lock and writes nothing, so it works
-/// beside a running e-lite (it sees the data as of its opening).
+/// One entry per block, read straight from the `blocks` family. The index is
+/// contiguous by construction; a gap is an integrity error, never silently
+/// skipped (heights would be wrong from there on).
+fn load_blkinfo(db: &DB) -> Result<BlkInfo> {
+    let cf = db
+        .cf_handle("blocks")
+        .ok_or_else(|| StoreError("missing column family blocks".to_string()))?;
+    let mut opts = ReadOptions::default();
+    opts.set_total_order_seek(true);
+    opts.fill_cache(false);
+    let mut info = BlkInfo::default();
+    for (index, item) in db
+        .iterator_cf_opt(cf, opts, IteratorMode::Start)
+        .enumerate()
+    {
+        let (k, v) = item?;
+        if k.len() != 4 {
+            return err("blocks key is not 4 bytes");
+        }
+        let height = u32::from_be_bytes([k[0], k[1], k[2], k[3]]);
+        if height as usize != index {
+            // A committed database is contiguous; `Store::open` compares the
+            // number of heights with the committed tip and rejects a gap.
+            // Synthetic test stores are the only callers that reach this.
+            break;
+        }
+        if v.len() != codec::BLOCK_VALUE_LEN {
+            return err(format!(
+                "block value at height {height} is {} bytes, not {}",
+                v.len(),
+                codec::BLOCK_VALUE_LEN
+            ));
+        }
+        let mut base = [0u8; 8];
+        base.copy_from_slice(&v[116..124]);
+        info.push(u64::from_be_bytes(base));
+    }
+    Ok(info)
+}
+
+fn read_meta_format(db: &DB) -> Result<Option<u32>> {
+    let Some(cf) = db.cf_handle("meta") else {
+        return Ok(None);
+    };
+    let Some(raw) = db.get_cf(cf, b"format")? else {
+        return Ok(None);
+    };
+    if raw.len() != 4 {
+        return err("meta.format is not a u32");
+    }
+    Ok(Some(u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]])))
+}
+
+fn require_schema(format: Option<u32>, path: &Path) -> Result<()> {
+    let Some(format) = format else {
+        // An empty database is initialized by `e-lite run`; the tip check in
+        // `Store::open` covers a database that has data but no format key.
+        return Ok(());
+    };
+    if format == SCHEMA_VERSION {
+        return Ok(());
+    }
+    Err(StoreError(format!(
+        "database schema v{format} but this build requires v{SCHEMA_VERSION}: schema v2 \
+         stores history as per-script lists and has no migration. Stop e-lite, move or \
+         delete {} and index again",
+        path.display()
+    )))
+}
+
+/// Read-only view of the history family for `e-lite doctor history`. It takes
+/// no lock and writes nothing, so it works beside a running e-lite (it sees
+/// the data as of its opening). It registers the same merge operator as the
+/// writer; without it every history key with pending operands would fail.
 pub struct HistoryReader {
     db: DB,
+    info: BlkInfo,
 }
 
 impl HistoryReader {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
         let mut opts = Options::default();
         opts.set_max_open_files(256);
-        let db = DB::open_cf_for_read_only(&opts, path.as_ref(), ["history"], false)?;
-        Ok(HistoryReader { db })
+        let mut history_opts = Options::default();
+        history_opts.set_merge_operator_associative(HISTORY_MERGE_NAME, history_concat);
+        let descriptors = vec![
+            ColumnFamilyDescriptor::new("meta", Options::default()),
+            ColumnFamilyDescriptor::new("blocks", Options::default()),
+            ColumnFamilyDescriptor::new("history", history_opts),
+        ];
+        let db = DB::open_cf_descriptors_read_only(&opts, path, descriptors, false)?;
+        require_schema(read_meta_format(&db)?, path)?;
+        let info = load_blkinfo(&db)?;
+        Ok(HistoryReader { db, info })
     }
 
-    fn cf(&self) -> Result<&rocksdb::ColumnFamily> {
+    fn history_cf(&self) -> Result<&rocksdb::ColumnFamily> {
         self.db
             .cf_handle("history")
             .ok_or_else(|| StoreError("missing column family history".to_string()))
     }
 
     pub fn count_for(&self, script: ScriptHash) -> Result<HistoryCount> {
-        count_history(&self.db, self.cf()?, script)
+        count_history(&self.db, self.history_cf()?, script, &self.info)
     }
 
     pub fn top_scripts(&self, top: usize) -> Result<HistoryTop> {
-        top_history(&self.db, self.cf()?, top)
+        top_history(&self.db, self.history_cf()?, top, &self.info)
     }
 }
 
@@ -474,14 +650,17 @@ impl Store {
             // prevout lookup into an extra disk read.
             table.set_cache_index_and_filter_blocks(false);
             table.set_pin_l0_filter_and_index_blocks_in_cache(true);
-            if PREFIX_CFS.contains(&name) {
-                // These families are never read by whole key, so the filter
-                // holds prefixes only (also smaller table readers). SSTs
-                // written before the extractor existed record no extractor
-                // name; RocksDB skips their prefix filter and reads them as
-                // before, so an existing index needs no migration.
-                cf_opts.set_prefix_extractor(SliceTransform::create_fixed_prefix(PREFIX_LEN));
+            if let Some((_, len)) = PREFIX_CFS.iter().find(|(n, _)| *n == name) {
+                // These families are read by prefix, so the filter holds
+                // prefixes only (also smaller table readers). `history` is a
+                // point lookup by the whole script hash and keeps the default
+                // whole-key filter.
+                cf_opts.set_prefix_extractor(SliceTransform::create_fixed_prefix(*len));
                 table.set_whole_key_filtering(false);
+            }
+            if name == "history" {
+                // Append-only lists: one merge per touched script per block.
+                cf_opts.set_merge_operator_associative(HISTORY_MERGE_NAME, history_concat);
             }
             cf_opts.set_block_based_table_factory(&table);
             descriptors.push(ColumnFamilyDescriptor::new(name, cf_opts));
@@ -523,9 +702,29 @@ impl Store {
             commit_txids_us: AtomicU64::new(0),
             commit_db_us: AtomicU64::new(0),
             rocksdb_opts,
+            blkinfo: RwLock::new(BlkInfo::default()),
         };
         store.check_schema()?;
         store.reconcile_txids()?;
+        let info = load_blkinfo(&store.db)?;
+        if let Some(tip) = store.committed_tip()? {
+            let expected = tip.height as u64 + 1;
+            // A database whose `blocks` family is empty but has a tip is a
+            // synthetic store (tests, manifest-only snapshots); reads that
+            // need a height fail loudly through `locate`. A non-empty family
+            // must cover the tip exactly.
+            if !info.bases.is_empty() && info.bases.len() as u64 != expected {
+                return err(format!(
+                    "blocks family has {} heights but the committed tip is {}",
+                    info.bases.len(),
+                    tip.height
+                ));
+            }
+        }
+        *store
+            .blkinfo
+            .write()
+            .map_err(|_| StoreError("blkinfo lock poisoned".into()))? = info;
         Ok(store)
     }
 
@@ -580,7 +779,7 @@ impl Store {
     fn prefix_iter<'a>(
         &'a self,
         name: &str,
-        prefix: &[u8; PREFIX_LEN],
+        prefix: &[u8],
     ) -> Result<DBIteratorWithThreadMode<'a, DB>> {
         let cf = self.cf(name)?;
         let mut opts = ReadOptions::default();
@@ -613,28 +812,55 @@ impl Store {
     }
 
     fn check_schema(&self) -> Result<()> {
-        if let Some(raw) = self.get_meta("format")? {
-            if raw.len() != 4 {
-                return err("meta.format is not a u32");
+        let format = match self.get_meta("format")? {
+            Some(raw) => {
+                if raw.len() != 4 {
+                    return err("meta.format is not a u32");
+                }
+                let mut a = [0u8; 4];
+                a.copy_from_slice(&raw);
+                Some(u32::from_be_bytes(a))
             }
-            let mut a = [0u8; 4];
-            a.copy_from_slice(&raw);
-            let v = u32::from_be_bytes(a);
-            if v > SCHEMA_VERSION {
-                return err(format!(
-                    "database schema v{v} is newer than supported v{SCHEMA_VERSION}"
-                ));
-            }
-        }
+            None => None,
+        };
+        require_schema(format, &self.path)?;
         if let Some(tip) = self.committed_tip()? {
-            if tip.schema_version > SCHEMA_VERSION {
+            if tip.schema_version != SCHEMA_VERSION {
                 return err(format!(
-                    "committed tip schema v{} is newer than supported v{SCHEMA_VERSION}",
-                    tip.schema_version
+                    "committed tip schema v{} but this build requires v{SCHEMA_VERSION}: \
+                     schema v2 has no migration; move or delete {} and index again",
+                    tip.schema_version,
+                    self.path.display()
                 ));
             }
         }
         Ok(())
+    }
+
+    /// Resolve a committed transaction number to `(height, tx_pos)`.
+    pub fn locate_txnum(&self, txnum: u64) -> Option<(u32, u32)> {
+        self.blkinfo.read().ok()?.locate(txnum)
+    }
+
+    /// Keep `blkinfo` in step with the committed blocks. A forward commit adds
+    /// the height it just wrote; a rewind truncates. Reading a missing block
+    /// stops the loop instead of inventing an entry, so `locate` fails loudly
+    /// rather than reporting a wrong height.
+    fn sync_blkinfo(&self, up_to: u32) {
+        let mut info = self
+            .blkinfo
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if info.bases.len() as u64 > up_to as u64 + 1 {
+            info.truncate(up_to as usize + 1);
+        }
+        while (info.bases.len() as u32) <= up_to {
+            let height = info.bases.len() as u32;
+            let Ok(Some(rec)) = self.get_block(height) else {
+                break;
+            };
+            info.push(rec.txnum_base);
+        }
     }
 
     /// On open, the flat txid file must match the committed tip exactly; extra
@@ -729,15 +955,9 @@ impl Store {
 
     // -------------------------------------------------------- occurrences
 
-    pub fn put_occurrence(
-        &self,
-        batch: &mut WriteBatch,
-        txid: Hash32,
-        height: u32,
-        tx_pos: u32,
-    ) -> Result<()> {
+    pub fn put_occurrence(&self, batch: &mut WriteBatch, txid: Hash32, txnum: u64) -> Result<()> {
         let cf = self.cf("tx_occurrences")?;
-        batch.put_cf(&cf, codec::occurrence_key(txid, height, tx_pos), []);
+        batch.put_cf(&cf, codec::occurrence_key(txid, txnum)?, []);
         Ok(())
     }
 
@@ -745,25 +965,33 @@ impl Store {
         &self,
         batch: &mut WriteBatch,
         txid: Hash32,
-        height: u32,
-        tx_pos: u32,
+        txnum: u64,
     ) -> Result<()> {
         let cf = self.cf("tx_occurrences")?;
-        batch.delete_cf(&cf, codec::occurrence_key(txid, height, tx_pos));
+        batch.delete_cf(&cf, codec::occurrence_key(txid, txnum)?);
         Ok(())
     }
 
+    /// `(height, tx_pos)` of every confirmed occurrence of `txid`, in chain
+    /// order. Keys carry only the first 8 bytes of the txid; every candidate
+    /// is checked against the flat txid file, so a prefix collision (or the
+    /// BIP30 duplicate) never returns another transaction.
     pub fn occurrences(&self, txid: Hash32) -> Result<Vec<(u32, u32)>> {
+        let prefix = &txid.as_bytes()[..codec::OCCURRENCE_PREFIX_LEN];
         let mut out = Vec::new();
-        for item in self.prefix_iter("tx_occurrences", txid.as_bytes())? {
+        for item in self.prefix_iter("tx_occurrences", prefix)? {
             let (k, _) = item?;
-            if k.len() != 40 || &k[..32] != txid.as_bytes() {
+            if k.len() != codec::OCCURRENCE_KEY_LEN || &k[..codec::OCCURRENCE_PREFIX_LEN] != prefix
+            {
                 break;
             }
-            out.push((
-                codec::parse_occurrence_key(&k)?.1,
-                codec::parse_occurrence_key(&k)?.2,
-            ));
+            let (_, txnum) = codec::parse_occurrence_key(&k)?;
+            if self.txid_at(txnum)? != txid {
+                continue;
+            }
+            if let Some(loc) = self.locate_txnum(txnum) {
+                out.push(loc);
+            }
         }
         out.sort();
         Ok(out)
@@ -771,90 +999,130 @@ impl Store {
 
     // ----------------------------------------------------------------- history
 
-    pub fn put_history(
+    /// Append one block's entries for `script`. `entries` is the concatenation
+    /// of 6-byte `(txnum, flags)` values in transaction order; the merge
+    /// operator appends it to the script's list without a read.
+    pub fn merge_history(
         &self,
         batch: &mut WriteBatch,
         script: ScriptHash,
-        height: u32,
-        tx_pos: u32,
-        effect: &HistoryEffect,
+        entries: &[u8],
     ) -> Result<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        if entries.len() % codec::HISTORY_ENTRY_LEN != 0 {
+            return err("history entries are not a multiple of 6 bytes");
+        }
         let cf = self.cf("history")?;
-        batch.put_cf(
-            &cf,
-            codec::history_key(script, height, tx_pos),
-            codec::history_value(effect),
-        );
+        batch.merge_cf(&cf, codec::history_key(script), entries);
         Ok(())
     }
 
-    pub fn delete_history(
+    /// Rewind: drop every entry at or above `txnum` from one script's list.
+    /// Only called by a reorg, once per touched script per block, and the
+    /// entries are ordered, so the cut is a tail truncation.
+    pub fn truncate_history_before(
         &self,
         batch: &mut WriteBatch,
         script: ScriptHash,
-        height: u32,
-        tx_pos: u32,
+        txnum: u64,
     ) -> Result<()> {
         let cf = self.cf("history")?;
-        batch.delete_cf(&cf, codec::history_key(script, height, tx_pos));
-        Ok(())
-    }
-
-    pub fn history_for_script(&self, script: ScriptHash) -> Result<Vec<(u32, u32, HistoryEffect)>> {
-        let prefix = script.0.as_bytes();
-        let mut out = Vec::new();
-        for item in self.prefix_iter("history", prefix)? {
-            let (k, v) = item?;
-            if k.len() != 40 || &k[..32] != prefix {
+        let key = codec::history_key(script);
+        let Some(value) = self.db.get_cf(&cf, key)? else {
+            return Ok(());
+        };
+        let rows = history_rows_of(&value)?;
+        let mut keep = rows;
+        for index in (0..rows).rev() {
+            if entry_txnum(&value, index)? >= txnum {
+                keep = index;
+            } else {
                 break;
             }
-            let (_, height, tx_pos) = codec::parse_history_key(&k)?;
-            out.push((height, tx_pos, codec::parse_history_value(&v)?));
         }
-        Ok(out)
+        if keep == rows {
+            return Ok(());
+        }
+        if keep == 0 {
+            batch.delete_cf(&cf, key);
+        } else {
+            batch.put_cf(&cf, key, &value[..keep * codec::HISTORY_ENTRY_LEN]);
+        }
+        Ok(())
     }
 
-    /// `history_for_script`, reading at most `max + 1` rows: the second value
-    /// says the script has more than `max` (29.25.2). A wallet subscribing a
-    /// script past the limit no longer loads every row just to refuse it.
+    fn history_rows(&self, script: ScriptHash, max: usize) -> Result<(HistoryRows, bool)> {
+        let cf = self.cf("history")?;
+        let Some(value) = self.db.get_cf(&cf, codec::history_key(script))? else {
+            return Ok((Vec::new(), false));
+        };
+        let rows = history_rows_of(&value)?;
+        let over = rows > max;
+        let take = rows.min(max);
+        let info = self
+            .blkinfo
+            .read()
+            .map_err(|_| StoreError("blkinfo lock poisoned".into()))?;
+        let mut out = Vec::with_capacity(take);
+        for index in 0..take {
+            let off = index * codec::HISTORY_ENTRY_LEN;
+            let (txnum, flags) =
+                codec::parse_history_entry(&value[off..off + codec::HISTORY_ENTRY_LEN])?;
+            let (height, tx_pos) = info.locate(txnum).ok_or_else(|| {
+                StoreError(format!("history txnum {txnum} is outside the block index"))
+            })?;
+            out.push(HistoryEntry {
+                height,
+                tx_pos,
+                spent: flags & codec::HISTORY_FLAG_SPENT != 0,
+                flags,
+            });
+        }
+        Ok((out, over))
+    }
+
+    pub fn history_for_script(&self, script: ScriptHash) -> Result<HistoryRows> {
+        Ok(self.history_rows(script, usize::MAX)?.0)
+    }
+
+    /// `history_for_script`, decoding at most `max` entries; the flag says the
+    /// script has more (the value length is known before decoding).
     pub fn history_for_script_bounded(
         &self,
         script: ScriptHash,
         max: usize,
     ) -> Result<(HistoryRows, bool)> {
-        let prefix = script.0.as_bytes();
-        let mut out = Vec::new();
-        for item in self.prefix_iter("history", prefix)? {
-            let (k, v) = item?;
-            if k.len() != 40 || &k[..32] != prefix {
-                break;
-            }
-            if out.len() == max {
-                return Ok((out, true));
-            }
-            let (_, height, tx_pos) = codec::parse_history_key(&k)?;
-            out.push((height, tx_pos, codec::parse_history_value(&v)?));
-        }
-        Ok((out, false))
+        self.history_rows(script, max)
     }
 
     /// Rows of `script` in the history family, with the first and last
-    /// height: keys only, no value decoding (`e-lite doctor history`).
+    /// height (`e-lite doctor history`). Schema v2 keeps the list in one
+    /// value, so this is a point read.
     pub fn history_count_for(&self, script: ScriptHash) -> Result<HistoryCount> {
-        count_history(&self.db, self.cf("history")?, script)
+        let info = self
+            .blkinfo
+            .read()
+            .map_err(|_| StoreError("blkinfo lock poisoned".into()))?;
+        count_history(&self.db, self.cf("history")?, script, &info)
     }
 
-    /// One pass over the whole history family: total rows, scripts, and the
-    /// `top` scripts with the most rows (`e-lite doctor history-top`).
+    /// One pass over the whole history family: total entries, scripts, and the
+    /// `top` scripts with the most entries (`e-lite doctor history-top`).
     pub fn history_top_scripts(&self, top: usize) -> Result<HistoryTop> {
-        top_history(&self.db, self.cf("history")?, top)
+        let info = self
+            .blkinfo
+            .read()
+            .map_err(|_| StoreError("blkinfo lock poisoned".into()))?;
+        top_history(&self.db, self.cf("history")?, top, &info)
     }
 
     /// The first script with history whose hash is at or after `key`,
     /// wrapping to the first one of the family. Script hashes are uniform,
     /// so a random (or keyed-random) `key` picks a script uniformly: the
     /// decoy wallets of the per-txid fetch mode are chosen this way (AUD-163).
-    pub fn script_at_or_after(&self, key: &[u8; PREFIX_LEN]) -> Result<Option<ScriptHash>> {
+    pub fn script_at_or_after(&self, key: &[u8; 32]) -> Result<Option<ScriptHash>> {
         let cf = self.cf("history")?;
         let mut opts = ReadOptions::default();
         opts.set_total_order_seek(true);
@@ -869,9 +1137,7 @@ impl Store {
             },
         };
         match first {
-            Some((k, _)) if k.len() >= PREFIX_LEN => {
-                Ok(Some(ScriptHash(Hash32::from_slice(&k[..PREFIX_LEN])?)))
-            }
+            Some((k, _)) if k.len() == 32 => Ok(Some(codec::parse_history_key(&k)?)),
             _ => Ok(None),
         }
     }
@@ -1077,6 +1343,7 @@ impl Store {
         self.write_batch(batch, sync)?;
         self.commit_db_us
             .store(db_started.elapsed().as_micros() as u64, Ordering::Relaxed);
+        self.sync_blkinfo(tip.height);
 
         if failpoints::get() == failpoints::AFTER_COMMIT {
             return err("failpoint: after_commit (db committed)");
@@ -1088,7 +1355,9 @@ impl Store {
     pub fn commit_tip_only(&self, batch: WriteBatch, tip: &IndexedTip) -> Result<()> {
         let mut batch = batch;
         self.put_tip(&mut batch, tip)?;
-        self.write_batch(batch, true)
+        self.write_batch(batch, true)?;
+        self.sync_blkinfo(tip.height);
+        Ok(())
     }
 
     fn write_batch(&self, batch: WriteBatch, sync: bool) -> Result<()> {
@@ -1680,6 +1949,31 @@ mod tests {
         assert!(Store::open(&dir).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
+    fn script(byte: u8) -> ScriptHash {
+        ScriptHash(Hash32([byte; 32]))
+    }
+
+    fn put_block_at(s: &Store, batch: &mut WriteBatch, height: u32, base: u64, count: u32) {
+        s.put_block(
+            batch,
+            &BlockRecord {
+                height,
+                hash: Hash32([height as u8; 32]),
+                header: [height as u8; 80],
+                tx_count: count,
+                txnum_base: base,
+            },
+        )
+        .unwrap();
+    }
+
+    fn entries(txnums: impl IntoIterator<Item = u64>) -> Vec<u8> {
+        let mut out = Vec::new();
+        for txnum in txnums {
+            out.extend_from_slice(&codec::history_entry(txnum, 0).unwrap());
+        }
+        out
+    }
 
     #[test]
     fn utxo_and_history_roundtrip() {
@@ -1698,267 +1992,181 @@ mod tests {
             coinbase: false,
         };
         let mut b = Store::batch();
+        put_block_at(&s, &mut b, 0, 0, 1);
         s.put_utxo(&mut b, &op, &val).unwrap();
-        s.put_history(
+        s.merge_history(
             &mut b,
             script,
-            3,
-            0,
-            &HistoryEffect {
-                received_sat: 5000,
-                spent_sat: 0,
-                flags: 0,
-            },
+            &codec::history_entry(0, codec::HISTORY_FLAG_SPENT).unwrap(),
         )
         .unwrap();
         s.write_batch(b, true).unwrap();
+        s.sync_blkinfo(0);
         assert_eq!(s.get_utxo(&op).unwrap().unwrap(), val);
         let utxos = s.utxos_for_script(script).unwrap();
         assert_eq!(utxos.len(), 1);
         assert_eq!(utxos[0].1, 5000);
         let hist = s.history_for_script(script).unwrap();
         assert_eq!(hist.len(), 1);
-        assert_eq!(hist[0].2.received_sat, 5000);
+        assert_eq!((hist[0].height, hist[0].tx_pos), (0, 0));
+        assert!(hist[0].spent);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The merge operator appends in commit order and the result survives a
+    /// reopen and a flush. This is the whole point of the schema v2 layout.
     #[test]
-    fn canonical_digest_is_stable_across_reopen() {
+    fn merge_appends_in_order_and_survives_reopen() {
         let _guard = serial();
-        let dir = tmp("digest");
-        let script = ScriptHash::from_script(b"\x51");
-        let d1 = {
+        let dir = tmp("merge");
+        let script = script(0x51);
+        {
             let s = Store::open(&dir).unwrap();
             s.init_identity(&identity()).unwrap();
             let mut b = Store::batch();
-            s.put_history(
-                &mut b,
-                script,
-                1,
-                0,
-                &HistoryEffect {
-                    received_sat: 9,
-                    spent_sat: 0,
-                    flags: 0,
-                },
-            )
-            .unwrap();
+            put_block_at(&s, &mut b, 0, 0, 10);
+            s.merge_history(&mut b, script, &entries(0..3)).unwrap();
             s.write_batch(b, true).unwrap();
-            s.canonical_digest().unwrap()
-        };
+            s.sync_blkinfo(0);
+
+            let mut b = Store::batch();
+            let mut second = entries(3..5);
+            second[5] = codec::HISTORY_FLAG_SPENT; // txnum 3, spent bit
+            s.merge_history(&mut b, script, &second).unwrap();
+            s.write_batch(b, true).unwrap();
+
+            let hist = s.history_for_script(script).unwrap();
+            assert_eq!(
+                hist.iter()
+                    .map(|r| (r.height, r.tx_pos))
+                    .collect::<Vec<_>>(),
+                vec![(0, 0), (0, 1), (0, 2), (0, 3), (0, 4)]
+            );
+            assert!(hist[3].spent && !hist[0].spent);
+            // Force the merge operator to run in compaction, not only at read
+            // time, and check the list again afterwards.
+            s.db.compact_range_cf(s.cf("history").unwrap(), None::<&[u8]>, None::<&[u8]>);
+            assert_eq!(s.history_for_script(script).unwrap().len(), 5);
+            s.flush_all().unwrap();
+        }
         let s = Store::open(&dir).unwrap();
-        assert_eq!(d1, s.canonical_digest().unwrap());
+        assert_eq!(s.history_for_script(script).unwrap().len(), 5);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Scripts that differ only in the last byte: the worst case for a
-    /// prefix scan that runs past its prefix.
-    fn neighbour_scripts() -> [ScriptHash; 3] {
-        let mut a = [0x42u8; 32];
-        a[31] = 0x10;
-        let mut b = a;
-        b[31] = 0x11;
-        let mut c = a;
-        c[31] = 0x0f;
-        [
-            ScriptHash(Hash32(a)),
-            ScriptHash(Hash32(b)),
-            ScriptHash(Hash32(c)),
-        ]
-    }
-
-    fn effect(sat: u64) -> HistoryEffect {
-        HistoryEffect {
-            received_sat: sat,
-            spent_sat: 0,
-            flags: 0,
-        }
-    }
-
-    fn assert_prefix_reads(s: &Store, scripts: &[ScriptHash; 3], txid_a: Hash32, txid_b: Hash32) {
-        let [a, b, c] = *scripts;
-        let ha = s.history_for_script(a).unwrap();
-        assert_eq!(
-            ha.iter().map(|r| (r.0, r.1)).collect::<Vec<_>>(),
-            vec![(1, 0), (2, 3)]
-        );
-        assert_eq!(s.history_for_script(b).unwrap().len(), 1);
-        assert!(s.history_for_script(c).unwrap().is_empty());
-        let ua = s.utxos_for_script(a).unwrap();
-        assert_eq!(ua.len(), 1);
-        assert_eq!(ua[0].1, 7);
-        assert!(s.utxos_for_script(c).unwrap().is_empty());
-        assert_eq!(s.occurrences(txid_a).unwrap(), vec![(1, 0), (5, 2)]);
-        assert_eq!(s.occurrences(txid_b).unwrap(), vec![(2, 3)]);
-    }
-
+    /// The digest hashes the logical list, not how many merge operands happen
+    /// to be uncompacted: two databases with the same entries hash the same.
     #[test]
-    fn prefix_scans_stop_at_the_script_boundary() {
+    fn digest_is_independent_of_merge_grouping() {
         let _guard = serial();
-        let dir = tmp("prefix");
+        let one = tmp("digest-one-merge");
+        let two = tmp("digest-two-merges");
+        let script = script(0x61);
+        for (dir, split) in [(&one, false), (&two, true)] {
+            let s = Store::open(dir).unwrap();
+            s.init_identity(&identity()).unwrap();
+            let mut b = Store::batch();
+            put_block_at(&s, &mut b, 0, 0, 10);
+            if split {
+                s.merge_history(&mut b, script, &entries(0..3)).unwrap();
+                s.write_batch(b, true).unwrap();
+                let mut b = Store::batch();
+                s.merge_history(&mut b, script, &entries(3..6)).unwrap();
+                s.write_batch(b, true).unwrap();
+            } else {
+                s.merge_history(&mut b, script, &entries(0..6)).unwrap();
+                s.write_batch(b, true).unwrap();
+            }
+            s.sync_blkinfo(0);
+        }
+        let a = Store::open(&one).unwrap().canonical_digest().unwrap();
+        let b = Store::open(&two).unwrap().canonical_digest().unwrap();
+        assert_eq!(a, b);
+        let _ = std::fs::remove_dir_all(&one);
+        let _ = std::fs::remove_dir_all(&two);
+    }
+
+    /// Two txids that share the 8-byte prefix. Every candidate is checked
+    /// against `txids.dat`, so neither query sees the other's occurrence, and
+    /// the BIP30 duplicate of `txid_a` is returned twice.
+    #[test]
+    fn occurrence_collision_and_bip30_are_verified() {
+        let _guard = serial();
+        let dir = tmp("occurrence");
         let s = Store::open(&dir).unwrap();
-        let scripts = neighbour_scripts();
-        let [a, b, _] = scripts;
         let txid_a = Hash32([0x55; 32]);
         let mut txid_b = txid_a;
-        txid_b.0[31] = 0x56;
+        txid_b.0[31] = 0x56; // same first 8 bytes
+        assert_eq!(txid_a.as_bytes()[..8], txid_b.as_bytes()[..8]);
 
-        let mut batch = Store::batch();
-        s.put_history(&mut batch, a, 1, 0, &effect(1)).unwrap();
-        s.put_history(&mut batch, a, 2, 3, &effect(2)).unwrap();
-        s.put_history(&mut batch, b, 1, 1, &effect(3)).unwrap();
-        let op = Outpoint {
-            txid: txid_a,
-            vout: 0,
-        };
-        let val = UtxoValue {
-            value_sat: 7,
-            script_hash: a,
-            creation_height: 1,
-            coinbase: false,
-        };
-        s.put_utxo(&mut batch, &op, &val).unwrap();
-        let op_b = Outpoint {
-            txid: txid_b,
-            vout: 1,
-        };
-        let val_b = UtxoValue {
-            script_hash: b,
-            ..val
-        };
-        s.put_utxo(&mut batch, &op_b, &val_b).unwrap();
-        s.put_occurrence(&mut batch, txid_a, 1, 0).unwrap();
-        s.put_occurrence(&mut batch, txid_a, 5, 2).unwrap(); // BIP30 duplicate
-        s.put_occurrence(&mut batch, txid_b, 2, 3).unwrap();
-        s.write_batch(batch, true).unwrap();
+        let mut b = Store::batch();
+        put_block_at(&s, &mut b, 0, 0, 10);
+        s.put_occurrence(&mut b, txid_a, 0).unwrap();
+        s.put_occurrence(&mut b, txid_a, 5).unwrap(); // BIP30 duplicate
+        s.put_occurrence(&mut b, txid_b, 3).unwrap();
+        let mut txids = vec![Hash32::ZERO; 10];
+        txids[0] = txid_a;
+        txids[3] = txid_b;
+        txids[5] = txid_a;
+        s.commit(
+            b,
+            &IndexedTip {
+                height: 0,
+                block_hash: Hash32([0xaa; 32]),
+                schema_version: SCHEMA_VERSION,
+                txnum: 10,
+            },
+            &txids,
+        )
+        .unwrap();
 
-        // Memtable path, then SST path (prefix bloom active).
-        assert_prefix_reads(&s, &scripts, txid_a, txid_b);
-        let digest = s.canonical_digest().unwrap();
-        s.flush_all().unwrap();
-        assert_prefix_reads(&s, &scripts, txid_a, txid_b);
-        // Full scans still see every key in order.
-        assert_eq!(digest, s.canonical_digest().unwrap());
-        assert_eq!(s.full_iter("history").unwrap().count(), 3);
-        assert_eq!(s.full_iter("utxo_by_script").unwrap().count(), 2);
-        assert_eq!(s.full_iter("tx_occurrences").unwrap().count(), 3);
-
-        // An unused script inside an SST's key range is answered by the
-        // prefix bloom, not by reading data blocks: the point of AUD-129.
-        let mut batch = Store::batch();
-        s.put_history(&mut batch, ScriptHash(Hash32([0x00; 32])), 9, 0, &effect(1))
-            .unwrap();
-        s.put_history(&mut batch, ScriptHash(Hash32([0xff; 32])), 9, 1, &effect(1))
-            .unwrap();
-        s.write_batch(batch, true).unwrap();
-        s.flush_all().unwrap();
-        // Iterator seeks report prefix-filter hits on these tickers (the
-        // `BloomFilterPrefix*` ones count point lookups only).
-        let useful = || {
-            let opts = s.rocksdb_opts.lock().unwrap();
-            opts.get_ticker_count(Ticker::NonLastLevelSeekFiltered)
-                + opts.get_ticker_count(Ticker::LastLevelSeekFiltered)
-        };
-        let before = useful();
-        assert!(s
-            .history_for_script(ScriptHash(Hash32([0x80; 32])))
-            .unwrap()
-            .is_empty());
-        assert!(
-            useful() > before,
-            "the prefix bloom must reject an unused script"
-        );
+        assert_eq!(s.occurrences(txid_a).unwrap(), vec![(0, 0), (0, 5)]);
+        assert_eq!(s.occurrences(txid_b).unwrap(), vec![(0, 3)]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A database written by schema v1 is refused with an actionable message:
+    /// there is no migration, only a fresh index.
     #[test]
-    fn index_written_without_prefix_extractor_still_reads() {
-        // An index built by an older release has SSTs without a prefix
-        // extractor. Opening it with the new options must not hide rows.
+    fn rejects_old_schema() {
         let _guard = serial();
-        let dir = tmp("legacy-prefix");
-        let scripts = neighbour_scripts();
-        let [a, b, c] = scripts;
+        let dir = tmp("old-schema");
         {
-            let mut opts = Options::default();
-            opts.create_if_missing(true);
-            opts.create_missing_column_families(true);
-            let descriptors = CF_NAMES
-                .iter()
-                .map(|n| ColumnFamilyDescriptor::new(*n, Options::default()));
-            let db = DB::open_cf_descriptors(&opts, &dir, descriptors).unwrap();
-            let history = db.cf_handle("history").unwrap();
-            db.put_cf(
-                history,
-                codec::history_key(a, 1, 0),
-                codec::history_value(&effect(1)),
-            )
-            .unwrap();
-            db.put_cf(
-                history,
-                codec::history_key(b, 1, 1),
-                codec::history_value(&effect(3)),
-            )
-            .unwrap();
-            db.flush_cf(history).unwrap();
+            let s = Store::open(&dir).unwrap();
+            let mut b = Store::batch();
+            s.put_meta(&mut b, "format", &1u32.to_be_bytes()).unwrap();
+            s.write_batch(b, true).unwrap();
         }
-        let s = Store::open(&dir).unwrap();
-        assert_eq!(s.history_for_script(a).unwrap().len(), 1);
-        assert_eq!(s.history_for_script(b).unwrap().len(), 1);
-        assert!(s.history_for_script(c).unwrap().is_empty());
-        // New SSTs (with the extractor) and old ones are read together.
-        let mut batch = Store::batch();
-        s.put_history(&mut batch, a, 2, 3, &effect(2)).unwrap();
-        s.write_batch(batch, true).unwrap();
-        s.flush_all().unwrap();
-        assert_eq!(
-            s.history_for_script(a)
-                .unwrap()
-                .iter()
-                .map(|r| (r.0, r.1))
-                .collect::<Vec<_>>(),
-            vec![(1, 0), (2, 3)]
-        );
-        assert_eq!(s.history_for_script(b).unwrap().len(), 1);
-        assert_eq!(s.full_iter("history").unwrap().count(), 3);
-        drop(s);
-        // And after a full compaction merges both kinds of files.
-        let s = Store::open(&dir).unwrap();
-        s.db.compact_range_cf(s.cf("history").unwrap(), None::<&[u8]>, None::<&[u8]>);
-        assert_eq!(s.history_for_script(a).unwrap().len(), 2);
-        assert_eq!(s.history_for_script(b).unwrap().len(), 1);
-        assert!(s.history_for_script(c).unwrap().is_empty());
+        let err = match Store::open(&dir) {
+            Ok(_) => panic!("a schema v1 database must be refused"),
+            Err(e) => e.to_string(),
+        };
+        assert!(err.contains("requires v2"), "{err}");
+        assert!(err.contains("no migration"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn history_is_bounded_counted_and_ranked() {
-        // 29.25.2: a script past the wallet limit is refused after limit + 1
-        // rows; `doctor history` counts one script and `history-top` ranks
-        // every script in one pass, also through the read-only reader.
+        // One row per script holding the whole list: `doctor history` is a
+        // point read and `history-top` scans scripts, not entries.
         let _guard = serial();
         let dir = tmp("history-diag");
-        let effect = HistoryEffect {
-            received_sat: 1,
-            spent_sat: 0,
-            flags: 0,
-        };
-        let big = ScriptHash(Hash32([0x10; 32]));
-        let mid = ScriptHash(Hash32([0x20; 32]));
-        let small = ScriptHash(Hash32([0x30; 32]));
-        let none = ScriptHash(Hash32([0x18; 32]));
+        let big = script(0x10);
+        let mid = script(0x20);
+        let small = script(0x30);
+        let none = script(0x18);
         {
             let s = Store::open(&dir).unwrap();
             let mut b = Store::batch();
-            for pos in 0..50u32 {
-                s.put_history(&mut b, big, 100 + pos / 10, pos, &effect)
-                    .unwrap();
+            for height in 0..=4u32 {
+                put_block_at(&s, &mut b, height, height as u64 * 10, 10);
             }
-            for pos in 0..7u32 {
-                s.put_history(&mut b, mid, 200, pos, &effect).unwrap();
-            }
-            s.put_history(&mut b, small, 300, 0, &effect).unwrap();
+            s.merge_history(&mut b, big, &entries(0..50)).unwrap();
+            s.merge_history(&mut b, mid, &entries(10..17)).unwrap();
+            s.merge_history(&mut b, small, &entries(20..21)).unwrap();
             s.write_batch(b, true).unwrap();
+            s.sync_blkinfo(4);
 
             let (rows, over) = s.history_for_script_bounded(big, 20).unwrap();
             assert_eq!(rows.len(), 20);
@@ -1974,8 +2182,8 @@ mod tests {
                 count,
                 HistoryCount {
                     rows: 50,
-                    first_height: 100,
-                    last_height: 104
+                    first_height: 0,
+                    last_height: 4
                 }
             );
             assert_eq!(s.history_count_for(none).unwrap().rows, 0);

@@ -123,7 +123,8 @@ impl DecoyPicker {
         let mut out = Vec::with_capacity(entries.len());
         let mut last: Option<(u32, el_model::BlockRecord)> = None;
         let prune_height = self.prune_height.load(Ordering::Relaxed);
-        for (height, pos, _) in entries {
+        for entry in entries {
+            let (height, pos) = (entry.height, entry.tx_pos);
             if height >= prune_height {
                 break;
             }

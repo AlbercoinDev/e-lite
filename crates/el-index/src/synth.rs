@@ -270,7 +270,7 @@ pub struct Oracle {
     /// "txid:vout" -> (value, script_hex, height, coinbase)
     utxos: HashMap<String, (u64, String, u32, bool)>,
     /// script_hex -> [(height, pos, received, spent)]
-    history: HashMap<String, Vec<(u32, u32, u64, u64)>>,
+    history: HashMap<String, Vec<(u32, u32, bool)>>,
     /// txid -> [(height, pos)]
     occurrences: HashMap<String, Vec<(u32, u32)>>,
     txnum: u64,
@@ -328,11 +328,13 @@ impl Oracle {
                 );
             }
 
-            for (script_hex, (received, spent)) in local.drain() {
+            for (script_hex, (_received, spent)) in local.drain() {
+                // Schema v2 stores only the "spent in this transaction" bit;
+                // the amounts are checked through the UTXO set below.
                 self.history
                     .entry(script_hex)
                     .or_default()
-                    .push((height, pos as u32, received, spent));
+                    .push((height, pos as u32, spent > 0));
             }
             self.occurrences
                 .entry(txid)
@@ -368,7 +370,7 @@ impl Oracle {
                 .history_for_script(sh)
                 .map_err(|e| e.to_string())?
                 .into_iter()
-                .map(|(h, p, e)| (h, p, e.received_sat, e.spent_sat))
+                .map(|e| (e.height, e.tx_pos, e.spent))
                 .collect::<Vec<_>>();
             got.sort();
             let mut want = expected.clone();

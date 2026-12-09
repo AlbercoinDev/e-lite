@@ -292,20 +292,15 @@ pub struct UndoCreated {
     pub script_hash: ScriptHash,
 }
 
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub struct UndoHistory {
-    pub script_hash: ScriptHash,
-    pub height: u32,
-    pub tx_pos: u32,
-}
-
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct UndoRecord {
     pub height: u32,
     pub block_hash: Hash32,
     pub spent: Vec<UndoSpent>,
     pub created: Vec<UndoCreated>,
-    pub history: Vec<UndoHistory>,
+    /// Scripts whose history list this block appended to. The entries to drop
+    /// on rewind are the ones with `txnum >= block.txnum_base`.
+    pub history: Vec<ScriptHash>,
     pub txids: Vec<Hash32>,
 }
 

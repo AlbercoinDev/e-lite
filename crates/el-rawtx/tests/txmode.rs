@@ -9,7 +9,7 @@ use bitcoin::{
     TxMerkleNode, TxOut, Witness,
 };
 use el_model::codec::SCHEMA_VERSION;
-use el_model::{BlockRecord, Hash32, HistoryEffect, IndexedTip, ScriptHash};
+use el_model::{BlockRecord, Hash32, IndexedTip, ScriptHash};
 use el_rawtx::{
     AttemptCtl, BlockSource, PrivacyParams, RawtxConfig, RawtxError, Resolver, Result, TxBatch,
     TxRef, TxSource,
@@ -142,18 +142,16 @@ fn chain_with_real_count(name: &str, real_count: u32) -> Chain {
             let id = txid_of(t);
             raw.insert(id, bitcoin::consensus::serialize(t));
             store
-                .put_occurrence(&mut batch, id, height, pos as u32)
+                .put_occurrence(&mut batch, id, txnum + pos as u64)
                 .unwrap();
             all_txids.push(id);
             for owner in &owners[pos] {
                 let sh = ScriptHash::from_script(script(*owner).as_bytes());
                 store
-                    .put_history(
+                    .merge_history(
                         &mut batch,
                         sh,
-                        height,
-                        pos as u32,
-                        &HistoryEffect::default(),
+                        &el_model::codec::history_entry(txnum + pos as u64, 0).unwrap(),
                     )
                     .unwrap();
                 if *owner == 1 {
@@ -915,7 +913,7 @@ fn live_tx_mode_mainnet() {
                 && wanted.iter().filter(|(_, h, _)| *h == height).count() < per_block
             {
                 store
-                    .put_occurrence(&mut batch, *id, height, pos as u32)
+                    .put_occurrence(&mut batch, *id, txnum + pos as u64)
                     .unwrap();
                 wanted.push((*id, height, pos as u32));
             }

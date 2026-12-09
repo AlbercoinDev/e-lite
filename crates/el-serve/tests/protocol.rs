@@ -4,8 +4,7 @@ use bitcoin::blockdata::constants::genesis_block;
 use bitcoin::Network;
 use el_mempool::Mempool;
 use el_model::{
-    BlockRecord, Chain, Hash32, HistoryEffect, IndexedTip, NetworkIdentity, Outpoint, ScriptHash,
-    UtxoValue,
+    BlockRecord, Chain, Hash32, IndexedTip, NetworkIdentity, Outpoint, ScriptHash, UtxoValue,
 };
 use el_rawtx::{BlockSource, RawtxConfig, RawtxError, Resolver};
 use el_rpc::{CoreClient, CoreConfig};
@@ -69,18 +68,12 @@ fn fixture() -> (Fixture, ScriptHash, Hash32) {
             },
         )
         .unwrap();
-    store.put_occurrence(&mut batch, txid, 0, 0).unwrap();
+    store.put_occurrence(&mut batch, txid, 0).unwrap();
     store
-        .put_history(
+        .merge_history(
             &mut batch,
             script,
-            0,
-            0,
-            &HistoryEffect {
-                received_sat: 1000,
-                spent_sat: 0,
-                flags: 0,
-            },
+            &el_model::codec::history_entry(0, 0).unwrap(),
         )
         .unwrap();
     store.put_utxo(&mut batch, &op, &utxo).unwrap();
@@ -470,7 +463,7 @@ fn slow_fixture_with_deadline(
             },
         )
         .unwrap();
-    store.put_occurrence(&mut batch, txid, 0, 0).unwrap();
+    store.put_occurrence(&mut batch, txid, 0).unwrap();
     store
         .commit(
             batch,
@@ -1216,7 +1209,7 @@ fn listunspent_follows_block_order_not_txid_order() {
     let middle = Hash32::from_hex(&"ff".repeat(32)).unwrap(); // largest txid, middle
     let mut batch = Store::batch();
     for (id, pos) in [(late, 2u32), (middle, 1u32)] {
-        s.store.put_occurrence(&mut batch, id, 0, pos).unwrap();
+        s.store.put_occurrence(&mut batch, id, pos as u64).unwrap();
         s.store
             .put_utxo(
                 &mut batch,
@@ -1230,8 +1223,21 @@ fn listunspent_follows_block_order_not_txid_order() {
             )
             .unwrap();
     }
+    // Schema v2 resolves an occurrence through the flat txid file, so the two
+    // synthetic transactions must exist there at txnum 1 and 2.
     let tip = s.store.committed_tip().unwrap().unwrap();
-    s.store.commit_tip_only(batch, &tip).unwrap();
+    s.store
+        .commit(
+            batch,
+            &IndexedTip {
+                height: tip.height,
+                block_hash: tip.block_hash,
+                schema_version: tip.schema_version,
+                txnum: 3,
+            },
+            &[middle, late],
+        )
+        .unwrap();
 
     let r = call(
         s,

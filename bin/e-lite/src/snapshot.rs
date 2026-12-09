@@ -108,9 +108,10 @@ fn check_manifest_header(manifest: &Manifest, chain: Chain) -> Result<(), E> {
         )
         .into());
     }
-    if manifest.schema > SCHEMA_VERSION {
+    if manifest.schema != SCHEMA_VERSION {
         return Err(format!(
-            "snapshot schema v{} is newer than supported v{}",
+            "snapshot schema v{} but this build requires v{}: schema v2 stores history \
+             as per-script lists and has no migration; export a fresh index or reindex",
             manifest.schema, SCHEMA_VERSION
         )
         .into());
@@ -887,6 +888,19 @@ mod tests {
         assert_eq!(m.genesis, Chain::Regtest.known_genesis().unwrap().to_hex());
         assert!(check_manifest_header(&m, Chain::Regtest).is_ok());
         assert!(check_manifest_header(&m, Chain::Signet).is_err());
+    }
+
+    /// There is no migration: a snapshot exported by schema v1 is refused by
+    /// the header check, before anything is extracted.
+    #[test]
+    fn old_schema_snapshot_is_refused_with_a_reindex_message() {
+        let mut m = sample_manifest();
+        m.schema = SCHEMA_VERSION - 1;
+        let err = check_manifest_header(&m, Chain::Regtest)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("no migration"), "{err}");
+        assert!(err.contains("reindex"), "{err}");
     }
 
     #[test]

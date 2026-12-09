@@ -5,7 +5,7 @@ use crate::types::*;
 use sha2::{Digest, Sha256};
 use std::fmt;
 
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
 pub const UNDO_MAGIC: u32 = 0x454C_5544; // "ELUD"
 
 // Exact byte sizes of one undo entry per section. Keep writer and reader in
@@ -13,7 +13,7 @@ pub const UNDO_MAGIC: u32 = 0x454C_5544; // "ELUD"
 // unreadable).
 pub const UNDO_SPENT_LEN: usize = 32 + 4 + 8 + 32 + 4 + 1; // 81
 pub const UNDO_CREATED_LEN: usize = 32 + 4 + 32; // 68
-pub const UNDO_HISTORY_LEN: usize = 32 + 4 + 4; // 40
+pub const UNDO_HISTORY_LEN: usize = 32; // script hash, no height/position
 pub const UNDO_TXID_LEN: usize = 32;
 /// magic + schema + height + block_hash + four counts + checksum
 pub const UNDO_MIN_LEN: usize = 4 + 4 + 4 + 32 + 4 * 4 + 32; // 92
@@ -110,46 +110,43 @@ pub fn parse_block_value(height: u32, buf: &[u8]) -> Result<BlockRecord> {
 
 // --------------------------------------------------------------------- history
 
-/// script(32) + height(4) + tx_pos(4)
-pub fn history_key(script: ScriptHash, height: u32, tx_pos: u32) -> [u8; 40] {
-    let mut out = [0u8; 40];
-    out[0..32].copy_from_slice(script.0.as_bytes());
-    out[32..36].copy_from_slice(&height.to_be_bytes());
-    out[36..40].copy_from_slice(&tx_pos.to_be_bytes());
-    out
+/// script(32). One row per script; the value is an append-only list of
+/// entries in transaction order (schema v2, AUD-130).
+pub fn history_key(script: ScriptHash) -> [u8; 32] {
+    *script.0.as_bytes()
 }
 
-pub fn parse_history_key(buf: &[u8]) -> Result<(ScriptHash, u32, u32)> {
-    if buf.len() != 40 {
-        return err("history key must be 40 bytes");
+pub fn parse_history_key(buf: &[u8]) -> Result<ScriptHash> {
+    if buf.len() != 32 {
+        return err("history key must be 32 bytes");
     }
-    Ok((
-        ScriptHash(get_hash(buf, 0)?),
-        get_u32(buf, 32)?,
-        get_u32(buf, 36)?,
-    ))
+    Ok(ScriptHash(get_hash(buf, 0)?))
 }
 
-/// received(8) + spent(8) + flags(2)
-pub const HISTORY_VALUE_LEN: usize = 18;
+/// One history entry: txnum (40 bits, big-endian) + flags (8 bits). Six bytes
+/// keeps the list ordered by transaction number and carries the "spent from
+/// this script in this transaction" bit without a second table.
+pub const HISTORY_ENTRY_LEN: usize = 6;
+pub const HISTORY_TXNUM_MAX: u64 = (1 << 40) - 1;
+pub const HISTORY_FLAG_SPENT: u8 = 0x01;
 
-pub fn history_value(e: &HistoryEffect) -> [u8; HISTORY_VALUE_LEN] {
-    let mut out = [0u8; HISTORY_VALUE_LEN];
-    out[0..8].copy_from_slice(&e.received_sat.to_be_bytes());
-    out[8..16].copy_from_slice(&e.spent_sat.to_be_bytes());
-    out[16..18].copy_from_slice(&e.flags.to_be_bytes());
-    out
-}
-
-pub fn parse_history_value(buf: &[u8]) -> Result<HistoryEffect> {
-    if buf.len() != HISTORY_VALUE_LEN {
-        return err("history value must be 18 bytes");
+pub fn history_entry(txnum: u64, flags: u8) -> Result<[u8; HISTORY_ENTRY_LEN]> {
+    if txnum > HISTORY_TXNUM_MAX {
+        return err(format!("txnum {txnum} does not fit in 40 bits"));
     }
-    Ok(HistoryEffect {
-        received_sat: get_u64(buf, 0)?,
-        spent_sat: get_u64(buf, 8)?,
-        flags: u16::from_be_bytes([buf[16], buf[17]]),
-    })
+    let mut out = [0u8; HISTORY_ENTRY_LEN];
+    out[0..5].copy_from_slice(&txnum.to_be_bytes()[3..8]);
+    out[5] = flags;
+    Ok(out)
+}
+
+pub fn parse_history_entry(buf: &[u8]) -> Result<(u64, u8)> {
+    if buf.len() != HISTORY_ENTRY_LEN {
+        return err("history entry must be 6 bytes");
+    }
+    let mut v = [0u8; 8];
+    v[3..8].copy_from_slice(&buf[0..5]);
+    Ok((u64::from_be_bytes(v), buf[5]))
 }
 
 // ------------------------------------------------------------------------ utxo
@@ -228,20 +225,30 @@ pub fn parse_script_utxo_value(buf: &[u8]) -> Result<(u64, u32, bool)> {
 
 // ----------------------------------------------------------------- occurrences
 
-/// txid(32) + height(4) + tx_pos(4)
-pub fn occurrence_key(txid: Hash32, height: u32, tx_pos: u32) -> [u8; 40] {
-    let mut out = [0u8; 40];
-    out[0..32].copy_from_slice(txid.as_bytes());
-    out[32..36].copy_from_slice(&height.to_be_bytes());
-    out[36..40].copy_from_slice(&tx_pos.to_be_bytes());
-    out
+/// txid prefix (first 8 bytes) + txnum (40 bits). Candidates are verified
+/// against `txids.dat`, which also handles BIP30 duplicates exactly.
+pub const OCCURRENCE_PREFIX_LEN: usize = 8;
+pub const OCCURRENCE_KEY_LEN: usize = OCCURRENCE_PREFIX_LEN + 5;
+
+pub fn occurrence_key(txid: Hash32, txnum: u64) -> Result<[u8; OCCURRENCE_KEY_LEN]> {
+    if txnum > HISTORY_TXNUM_MAX {
+        return err(format!("txnum {txnum} does not fit in 40 bits"));
+    }
+    let mut out = [0u8; OCCURRENCE_KEY_LEN];
+    out[0..OCCURRENCE_PREFIX_LEN].copy_from_slice(&txid.as_bytes()[..OCCURRENCE_PREFIX_LEN]);
+    out[OCCURRENCE_PREFIX_LEN..].copy_from_slice(&txnum.to_be_bytes()[3..8]);
+    Ok(out)
 }
 
-pub fn parse_occurrence_key(buf: &[u8]) -> Result<(Hash32, u32, u32)> {
-    if buf.len() != 40 {
-        return err("occurrence key must be 40 bytes");
+pub fn parse_occurrence_key(buf: &[u8]) -> Result<([u8; OCCURRENCE_PREFIX_LEN], u64)> {
+    if buf.len() != OCCURRENCE_KEY_LEN {
+        return err("occurrence key must be 13 bytes");
     }
-    Ok((get_hash(buf, 0)?, get_u32(buf, 32)?, get_u32(buf, 36)?))
+    let mut prefix = [0u8; OCCURRENCE_PREFIX_LEN];
+    prefix.copy_from_slice(&buf[..OCCURRENCE_PREFIX_LEN]);
+    let mut v = [0u8; 8];
+    v[3..8].copy_from_slice(&buf[OCCURRENCE_PREFIX_LEN..]);
+    Ok((prefix, u64::from_be_bytes(v)))
 }
 
 // ------------------------------------------------------------------------- tip
@@ -313,9 +320,9 @@ pub fn undo_value(r: &UndoRecord) -> Vec<u8> {
 
     push_u32(&mut out, r.history.len() as u32);
     for h in &r.history {
-        out.extend_from_slice(h.script_hash.0.as_bytes());
-        push_u32(&mut out, h.height);
-        push_u32(&mut out, h.tx_pos);
+        // Schema v2: the block's txnum base identifies the entries to drop on
+        // rewind, so the undo record only needs the scripts it touched.
+        out.extend_from_slice(h.0.as_bytes());
     }
 
     push_u32(&mut out, r.txids.len() as u32);
@@ -420,15 +427,8 @@ pub fn parse_undo_value(buf: &[u8]) -> Result<UndoRecord> {
     }
     let mut history = Vec::with_capacity(hist_n);
     for _ in 0..hist_n {
-        let script_hash = ScriptHash(get_hash(body, off)?);
-        let h = get_u32(body, off + 32)?;
-        let p = get_u32(body, off + 36)?;
-        off += 40;
-        history.push(UndoHistory {
-            script_hash,
-            height: h,
-            tx_pos: p,
-        });
+        history.push(ScriptHash(get_hash(body, off)?));
+        off += UNDO_HISTORY_LEN;
     }
 
     let tx_n = get_u32(body, off)? as usize;
@@ -485,11 +485,7 @@ mod tests {
                 },
                 script_hash: ScriptHash(Hash32::from_hex(&"55".repeat(32)).unwrap()),
             }],
-            history: vec![UndoHistory {
-                script_hash: ScriptHash(Hash32::from_hex(&"66".repeat(32)).unwrap()),
-                height: 42,
-                tx_pos: 1,
-            }],
+            history: vec![ScriptHash(Hash32::from_hex(&"66".repeat(32)).unwrap())],
             txids: vec![Hash32::from_hex(&"77".repeat(32)).unwrap()],
         }
     }
@@ -559,10 +555,18 @@ mod tests {
 
     #[test]
     fn keys_are_order_preserving() {
-        let a = history_key(ScriptHash::default(), 1, 1);
-        let b = history_key(ScriptHash::default(), 1, 2);
-        let c = history_key(ScriptHash::default(), 2, 0);
-        assert!(a < b && b < c);
+        // History entries are sorted by the 40-bit transaction number.
+        let a = history_entry(1, 0).unwrap();
+        let b = history_entry(1, HISTORY_FLAG_SPENT).unwrap();
+        let c = history_entry(1 << 32, 0).unwrap();
+        assert_eq!(&a[..5], &b[..5], "flags do not change the txnum order");
+        assert!(a < c);
+        assert_eq!(parse_history_entry(&a).unwrap(), (1, 0));
+        assert_eq!(parse_history_entry(&b).unwrap(), (1, HISTORY_FLAG_SPENT));
+
+        let h1 = history_key(ScriptHash(Hash32([0x01; 32])));
+        let h2 = history_key(ScriptHash(Hash32([0x02; 32])));
+        assert!(h1 < h2);
 
         let u1 = utxo_key(&Outpoint {
             txid: Hash32::default(),
@@ -598,7 +602,9 @@ mod tests {
     #[test]
     fn rejects_truncated_and_foreign_values() {
         assert!(parse_block_value(0, &[0u8; 10]).is_err());
-        assert!(parse_history_value(&[0u8; 17]).is_err());
+        assert!(parse_history_entry(&[0u8; 5]).is_err());
+        assert!(parse_occurrence_key(&[0u8; 12]).is_err());
+        assert!(history_entry(HISTORY_TXNUM_MAX + 1, 0).is_err());
         assert!(parse_utxo_value(&[0u8; 44]).is_err());
         assert!(parse_tip_value(&[0u8; 47]).is_err());
         // version newer than ours

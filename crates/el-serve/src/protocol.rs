@@ -532,7 +532,7 @@ pub(crate) fn param_scripthash(params: &Value) -> RpcResult<ScriptHash> {
     ScriptHash::from_electrum_hex(s).map_err(|e| RpcError::invalid(e.to_string()))
 }
 
-pub(crate) type HistoryRow = (u32, u32, Hash32, u64, u64);
+pub(crate) type HistoryRow = (u32, u32, Hash32, bool);
 
 /// Error text for a script whose history is past `MAX_HISTORY_ENTRIES`.
 fn too_large_message(script: ScriptHash, what: &str) -> String {
@@ -571,7 +571,8 @@ pub(crate) fn history_entries_with_code(
     // Blocks in history order with their transactions, for the prefetcher.
     let mut prefetch_blocks: Vec<(Hash32, u32, Vec<Hash32>)> = Vec::new();
     let block_prefetch = prefetch && shared.prefetch.per_history() > 0;
-    for (height, tx_pos, effect) in entries {
+    for entry in entries {
+        let (height, tx_pos) = (entry.height, entry.tx_pos);
         let rec = match blocks.get(&height) {
             Some(r) => *r,
             None => {
@@ -595,7 +596,7 @@ pub(crate) fn history_entries_with_code(
                 _ => prefetch_blocks.push((rec.hash, height, vec![txid])),
             }
         }
-        out.push((height, tx_pos, txid, effect.received_sat, effect.spent_sat));
+        out.push((height, tx_pos, txid, entry.spent));
     }
     if prefetch && shared.prefetch.enabled() && shared.resolver.uses_txid_recovery() {
         // Per-txid mode (AUD-163): bounded, background recovery of pruned
@@ -644,7 +645,7 @@ pub(crate) fn history_value(
     let entries = history_entries_with_code(shared, script, too_large_code, true)?;
     let mem_entries = history_mempool(shared, script, &entries);
     let mut arr = Vec::with_capacity(entries.len() + mem_entries.len());
-    for (height, _, txid, _, _) in entries {
+    for (height, _, txid, _) in entries {
         arr.push(json!({"tx_hash": txid.to_hex(), "height": height}));
     }
     // Electrum history appends mempool entries after the confirmed ones.
@@ -750,7 +751,7 @@ pub(crate) fn status_value(
         return Ok(None);
     }
     let mut hasher = Sha256::new();
-    for (height, _, txid, _, _) in entries {
+    for (height, _, txid, _) in entries {
         hasher.update(format!("{txid}:{height}:").as_bytes());
     }
     for (txid, _, height) in mem_entries {
@@ -775,8 +776,8 @@ fn history_mempool(
         let pending: HashSet<_> = entries.iter().map(|(id, _, _)| *id).collect();
         let overlap: HashSet<_> = confirmed
             .iter()
-            .filter(|(_, _, id, _, _)| pending.contains(id))
-            .map(|(_, _, id, _, _)| *id)
+            .filter(|(_, _, id, _)| pending.contains(id))
+            .map(|(_, _, id, _)| *id)
             .collect();
         entries.retain(|(id, _, _)| !overlap.contains(id));
     }
@@ -1058,8 +1059,9 @@ pub(crate) fn outpoint_status(
             )));
         }
         let mut candidates = Vec::new();
-        for (height, tx_pos, effect) in entries {
-            if height < funder_height || effect.spent_sat == 0 {
+        for entry in entries {
+            let (height, tx_pos) = (entry.height, entry.tx_pos);
+            if height < funder_height || !entry.spent {
                 continue;
             }
             let rec = shared

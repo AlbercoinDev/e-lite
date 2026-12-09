@@ -152,7 +152,9 @@ fn setup_with(dir: &PathBuf, height: u32, block: Block) -> (Arc<Store>, Hash32, 
         };
         store.put_block(&mut batch, &rec).unwrap();
     }
-    store.put_occurrence(&mut batch, txid, height, 0).unwrap();
+    store
+        .put_occurrence(&mut batch, txid, height as u64)
+        .unwrap();
     store
         .commit(
             batch,
@@ -508,9 +510,7 @@ fn live_esplora_resolver_tip() {
             },
         )
         .unwrap();
-    store
-        .put_occurrence(&mut batch, txid, height, pos as u32)
-        .unwrap();
+    store.put_occurrence(&mut batch, txid, pos as u64).unwrap();
     store
         .commit(
             batch,
@@ -1082,7 +1082,7 @@ fn live_tor_burst_mainnet() {
         // A txid that is not in the block: the download and full
         // verification run, then the lookup reports "not in the block".
         store
-            .put_occurrence(&mut batch, Hash32([i as u8 + 1; 32]), rec.height, 0)
+            .put_occurrence(&mut batch, Hash32([i as u8 + 1; 32]), 0)
             .unwrap();
     }
     let top = records.iter().max_by_key(|r| r.height).unwrap();
