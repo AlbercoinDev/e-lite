@@ -1411,7 +1411,9 @@ fn a_disconnect_frees_the_slot_while_downloads_are_in_flight() {
     use std::net::{TcpListener, TcpStream};
     use std::sync::atomic::Ordering;
 
-    let delay = Duration::from_secs(4);
+    // A long download gives the assertion room on a loaded CI runner: the
+    // slot must come back well before the download ends (5 s < 10 s).
+    let delay = Duration::from_secs(10);
     let (shared, txid, dir) = slow_fixture(delay);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
@@ -1445,7 +1447,7 @@ fn a_disconnect_frees_the_slot_while_downloads_are_in_flight() {
         assert_eq!(shared.stats.clients.load(Ordering::SeqCst), 1);
         drop(sock);
         assert!(
-            freed_within(Duration::from_secs(2)),
+            freed_within(Duration::from_secs(5)),
             "{lines} lines: the slot waited for the downloads"
         );
     }
