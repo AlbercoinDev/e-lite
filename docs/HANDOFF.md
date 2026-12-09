@@ -26,8 +26,10 @@ an actionable message; the index is built from zero.
   `txids.dat` (BIP30 included). Heights come from an in-memory `blkinfo`.
 - `utxo` and `utxo_by_script` are unchanged; zstd bottommost is still open.
 - Basic gates run on this host: `cargo fmt --check`, `clippy -D warnings`,
-  `cargo test --workspace`, `check-docs.sh`, `shellcheck`, and the
-  `regtest`, `launch_core` and `snapshot` e2e suites.
+  `cargo test --workspace`, `check-docs.sh`, and the `regtest`, `launch_core`
+  and `snapshot` e2e suites, including `regtest` with the release binary.
+  `shellcheck` is not installed here; the installer and scripts were not
+  touched by this change.
 - Pending on `debian-n100` (owner will drive): from-zero index size and IBD
   time on testnet4/signet/mainnet vs v1, size at the tip after compaction,
   and then `recovery`, `pruned_ibd`, `multi_instance`, Sparrow and Electrum
