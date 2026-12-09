@@ -436,11 +436,11 @@ COMMANDS:
     init             validate network/genesis against Core and create the database
     doctor           check config, Core, disk, ports and database integrity
     doctor history <scripthash>
-                     rows of one script in the index (read-only, works while
+                     history entries of one script (read-only, works while
                      e-lite runs; the hash is the one a wallet error shows)
     doctor history-top [N]
-                     the N scripts with the most index rows (default 20; a
-                     full scan: minutes to an hour on mainnet)
+                     the N scripts with the most history entries (default 20;
+                     a full scan: minutes to an hour on mainnet)
     index            index the active chain (add --no-follow to stop at tip)
     serve            serve Electrum queries from an already indexed database
     run              index and serve in one process (recommended; waits for Core)
