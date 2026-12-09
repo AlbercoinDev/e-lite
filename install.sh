@@ -28,10 +28,12 @@ FORCE=0
 PIN_VERSION=""
 CORE_VERSION=""
 ASSET="e-lite_x86_64-unknown-linux-gnu.tar.gz"
-# Tor expert bundle (GPLv3 binary, downloaded from the Tor Project at install
-# time; e-lite does not redistribute it).
-TOR_BUNDLE_VERSION="16.0"
-TOR_BUNDLE_SHA256="cc950ebe9acb80188325c3a2cd8817def7dd7237d6fdcd861bb87b234a0cb2fd"
+# Tor expert bundle: the `tor` daemon and its libraries (the network, not the
+# Tor Browser), published by the Tor Project. It is downloaded at install time
+# and e-lite does not redistribute it. The URL lives under `torbrowser/`
+# because that is where the Tor Project publishes every bundle.
+TOR_BUNDLE_VERSION="16.0.4"
+TOR_BUNDLE_SHA256="a5ac5838df392c793e98170ff86b4de01d85e9ac11a6471e5c8b6b60c83fc6c7"
 TOR_BUNDLE_URL="https://dist.torproject.org/torbrowser/${TOR_BUNDLE_VERSION}/tor-expert-bundle-linux-x86_64-${TOR_BUNDLE_VERSION}.tar.gz"
 
 usage() {
@@ -87,9 +89,26 @@ esac
 if [ ! -f /etc/debian_version ] && [ "$FORCE" -eq 0 ]; then
   die "this build targets Debian 12+ (no /etc/debian_version found; use --force to override)"
 fi
-command -v curl >/dev/null 2>&1 || die "curl is required"
-command -v sha256sum >/dev/null 2>&1 || die "sha256sum is required"
-command -v tar >/dev/null 2>&1 || die "tar is required"
+# Everything this script runs. The one-line form (`curl ... | sh`) already
+# needs curl before the script starts; on a minimal Debian/Ubuntu:
+#   sudo apt install -y curl ca-certificates
+missing=""
+for cmd in curl sha256sum tar gzip mktemp install awk sed grep cat mkdir mv rm chmod cp uname id; do
+  command -v "$cmd" >/dev/null 2>&1 || missing="$missing $cmd"
+done
+if [ "$SYSTEM" -eq 1 ] && ! command -v dpkg >/dev/null 2>&1; then
+  missing="$missing dpkg"
+fi
+if [ -n "$missing" ]; then
+  hint="sudo apt install -y curl ca-certificates tar gzip coreutils"
+  if [ "$SYSTEM" -eq 1 ]; then
+    hint="$hint dpkg"
+  fi
+  die "missing required command(s):$missing ($hint)"
+fi
+if [ ! -f /etc/ssl/certs/ca-certificates.crt ]; then
+  warn "ca-certificates is missing; HTTPS downloads may fail (sudo apt install -y ca-certificates)"
+fi
 
 TMP="$(mktemp -d)"
 cleanup() { rm -rf "$TMP"; }

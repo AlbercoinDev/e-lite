@@ -1,7 +1,7 @@
 # Session handoff
 
-**Updated:** 2026-12-09 (schema v2 branch: per-script history lists)
-**Release:** https://github.com/AlbercoinDev/e-lite/releases/tag/v0.1.0-alpha.29.26.4
+**Updated:** 2026-12-09 (0.1.1-alpha.1.0: schema v2, history lists)
+**Release:** https://github.com/AlbercoinDev/e-lite/releases/tag/v0.1.1-alpha.1.0
 
 This is the short “where we are”. The invariants live in
 [`AGENTS.md`](../AGENTS.md); the
@@ -10,10 +10,10 @@ conflicts with a newer commit, the newer commit wins; update this file.
 Per-release detail lives in [`CHANGELOG.md`](../CHANGELOG.md); this handoff
 keeps only what a new session needs.
 
-## In progress: schema v2 — history lists (2026-12-09)
+## Schema v2 — history lists (released 2026-12-09)
 
-Branch `schema-v2-merge-history`, **not released**; `main` and the published
-binaries stay on schema v1. `SCHEMA_VERSION = 2` has **no migration**: a v1
+Shipped in `0.1.1-alpha.1.0`; `0.1.0-alpha.29.26.4` is the last schema v1
+release. `SCHEMA_VERSION = 2` has **no migration**: a v1
 database, a v1 snapshot manifest and a read-only doctor open are refused with
 an actionable message; the index is built from zero.
 
@@ -28,12 +28,12 @@ an actionable message; the index is built from zero.
 - Basic gates run on this host: `cargo fmt --check`, `clippy -D warnings`,
   `cargo test --workspace`, `check-docs.sh`, and the `regtest`, `launch_core`
   and `snapshot` e2e suites, including `regtest` with the release binary.
-  `shellcheck` is not installed here; the installer and scripts were not
-  touched by this change.
+  `shellcheck` runs in CI (not installed on this host).
 - Pending on `debian-n100` (owner will drive): from-zero index size and IBD
   time on testnet4/signet/mainnet vs v1, size at the tip after compaction,
   and then `recovery`, `pruned_ibd`, `multi_instance`, Sparrow and Electrum
-  1.6/1.7. The release waits for the >=35 % measurement.
+  1.6/1.7. This is the acceptance run for the release; the >=35 % result goes
+  to AUD-130/TUNING when available.
 - AUD-198 stays open and diagnosable: `history` is still keyed by the full
   script hash and `doctor history` is now a single point read.
 
@@ -123,6 +123,11 @@ no repitas contexto ni rehagas decisiones ya documentadas.
 Per-release detail lives in [`CHANGELOG.md`](../CHANGELOG.md); these lines are
 only orientation for a new session.
 
+- **0.1.1-alpha.1.0** — schema v2: `history` is one row per script (full
+  hash) with an append list of 6-byte `txnum`+flags entries after a RocksDB
+  merge operator; occurrences are 13-byte keys verified against `txids.dat`.
+  **No migration**: a v1 index is refused and must be moved or deleted. The
+  installer bundles Tor 16.0.4 (the daemon) and checks its prerequisites.
 - **29.26.4** — built-in wallet banner restructured: 50-column READY box with
   `e-lite (Electrum-Lite)` on its own line, a boxless INDEXING banner and the
   closing `Wallet ready to use. Enjoy and be careful.` / `Be patient my

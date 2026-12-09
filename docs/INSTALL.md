@@ -43,6 +43,17 @@ curl -fsSL https://github.com/AlbercoinDev/e-lite/releases/latest/download/insta
 curl -fsSL https://github.com/AlbercoinDev/e-lite/releases/latest/download/install.sh | sh -s -- --with-core --yes
 ```
 
+On a minimal Debian/Ubuntu the one-line form needs its downloader first:
+
+```bash
+sudo apt install -y curl ca-certificates
+```
+
+**Updating to 0.1.1-alpha.1.0 or later changes the index format** (schema v2,
+no migration): after the update the node refuses the old index and stops.
+Move or delete `<data-dir>/<network>/` and index from zero; see
+[`OPERATIONS.md`](OPERATIONS.md#schema-v2-a-fresh-index-is-required).
+
 The installer:
 
 1. downloads the latest release tarball or `.deb`;
@@ -51,8 +62,9 @@ The installer:
    `.e-lite.new` next to the target and renames it; `--system` installs the
    `.deb` with `dpkg`, which places the system binary and does not touch a
    per-user install in `~/.local/bin`);
-4. downloads the official Tor expert bundle (pinned version, SHA-256 verified)
-   to `<prefix>/lib/e-lite/tor`; `--without-tor` skips it. If the download fails
+4. downloads the official Tor expert bundle (the `tor` **daemon** and its
+   libraries, not the Tor Browser; pinned version, SHA-256 verified) to
+   `<prefix>/lib/e-lite/tor`; `--without-tor` skips it. If the download fails
    or `tor` is already in `PATH`, Tor still works through the system binary;
 5. optionally installs/updates the latest official Bitcoin Core from
    bitcoincore.org, verifying its published checksums; a failed download or
@@ -73,7 +85,7 @@ export PATH="$HOME/.local/bin:$PATH"
 Pick any published tag (the leading `v` is not part of `--version`):
 
 ```bash
-VERSION=0.1.0-alpha.29.19.2          # replace with the tag you want
+VERSION=0.1.1-alpha.1.0          # replace with the tag you want
 curl -fsSL "https://github.com/AlbercoinDev/e-lite/releases/download/v$VERSION/install.sh" \
   | sh -s -- --version "$VERSION" --yes
 ```
@@ -81,7 +93,7 @@ curl -fsSL "https://github.com/AlbercoinDev/e-lite/releases/download/v$VERSION/i
 With Core:
 
 ```bash
-VERSION=0.1.0-alpha.29.19.2          # replace with the tag you want
+VERSION=0.1.1-alpha.1.0          # replace with the tag you want
 curl -fsSL "https://github.com/AlbercoinDev/e-lite/releases/download/v$VERSION/install.sh" \
   | sh -s -- --version "$VERSION" --with-core --yes
 ```

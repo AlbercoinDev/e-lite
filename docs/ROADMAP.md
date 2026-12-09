@@ -44,8 +44,6 @@ older notes still match. Findings still open are in [`AUDIT.md`](AUDIT.md).
 
 | Priority | Item | Why / acceptance |
 |---|---|---|
-| P1 | History lists (schema v2, AUD-130) | **Implemented on branch `schema-v2-merge-history` (2026-12-09).** One row per script (full 32-byte key) with 6-byte `txnum`+flags entries appended by a RocksDB merge operator, plus 13-byte occurrences verified against `txids.dat`; see [ADR-021](adr/ADR-021-HISTORY-LISTS.md). From-zero, no migration. Remaining: from-zero size and IBD time on testnet4/signet/mainnet vs v1 (go/no-go at >=35 %), size at the tip after compaction, and the release. |
-| P2 | 40-bit tx refs / compact occurrence encoding | delivered by schema v2 on the branch (u40 txnum, 13-byte occurrence verified against `txids.dat`); BIP30 covered by the store test. |
 | P2 | zstd/bottommost compression experiments | measure size vs CPU on HDD/SSD; no silent format change; applies to newly compacted data. |
 | P3 | Incremental/encrypted snapshots | per-file sizes/SHA-256 and `--verify=full` are delivered; incremental backups and confidentiality of the chain-data archive are less urgent than the row above. |
 | P3 | Undo retention policy | the bounded reorg window is conservative; tune only with recovery tests. |

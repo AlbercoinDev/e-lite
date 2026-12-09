@@ -1,10 +1,11 @@
 # Changelog
 
-## Unreleased — schema v2 (history lists)
+## 0.1.1-alpha.1.0 — 2026-12-09
 
 - **The index format changes. There is no migration.** A v1 database, a v1
   snapshot manifest and `doctor` on a v1 database are refused with a message
-  that asks for a fresh index. `main` keeps schema v1 until this branch ships.
+  that says this build will not open or modify the index and asks for a fresh
+  one. `0.1.0-alpha.29.26.4` is the last schema v1 release.
 - `history` is now one RocksDB row per script: the full 32-byte script hash as
   the key and an append-only list of 6-byte entries (40-bit `txnum` plus a
   flags byte) as the value. A RocksDB merge operator appends one operand per
@@ -18,10 +19,14 @@
   are resolved from an in-memory `txnum_base` per block loaded from `blocks`.
 - Decoy selection, `doctor history <hash>` and exact per-script attribution
   are unchanged: the full script hash stays in the key.
+- The installer now bundles Tor **16.0.4** (the `tor` daemon, not the Tor
+  Browser) instead of the removed 16.0 bundle, and checks every command it
+  uses before starting. On a minimal Debian/Ubuntu, install the one-line
+  prerequisite first: `sudo apt install -y curl ca-certificates`.
 - Index size is expected to drop substantially (the equivalent Fulcrum design
   is 102-135 GB on mainnet). The exact v2 size and IBD time are measured from
-  zero on testnet4, signet and mainnet before any release; docs keep the v1
-  figure until then.
+  zero on testnet4, signet and mainnet as the acceptance run for this release;
+  the numbers are published when available.
 
 ## 0.1.0-alpha.29.26.4 — 2026-11-19
 

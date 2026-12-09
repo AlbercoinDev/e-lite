@@ -529,8 +529,8 @@ fn require_schema(format: Option<u32>, path: &Path) -> Result<()> {
     }
     Err(StoreError(format!(
         "database schema v{format} but this build requires v{SCHEMA_VERSION}: schema v2 \
-         stores history as per-script lists and has no migration. Stop e-lite, move or \
-         delete {} and index again",
+         stores history as per-script lists and has no migration. This build will not \
+         open or modify that index; stop e-lite, move or delete {} and index again",
         path.display()
     )))
 }
@@ -828,7 +828,8 @@ impl Store {
             if tip.schema_version != SCHEMA_VERSION {
                 return err(format!(
                     "committed tip schema v{} but this build requires v{SCHEMA_VERSION}: \
-                     schema v2 has no migration; move or delete {} and index again",
+                     schema v2 has no migration and this build will not open or modify \
+                     that index; move or delete {} and index again",
                     tip.schema_version,
                     self.path.display()
                 ));
@@ -2143,6 +2144,7 @@ mod tests {
         };
         assert!(err.contains("requires v2"), "{err}");
         assert!(err.contains("no migration"), "{err}");
+        assert!(err.contains("will not open or modify"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

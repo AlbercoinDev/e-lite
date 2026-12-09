@@ -16,6 +16,7 @@ layout, `docs/` paths). The current behaviour is the code plus
 | [ADR-018](ADR-018-SILENT-PAYMENTS.md) | 2026-11-02 | Silent payments: opt-in gate now, BIP352 indexer deferred. |
 | [ADR-019](ADR-019-BULK.md) | 2026-11-02 | Bulk ingest from Core block files, including manual pruning and the prune gate. |
 | [ADR-020](ADR-020-CORE-LIFECYCLE.md) | 2026-11-02 | Core lifecycle, local pruned IBD, lag guard and the pause/resume policy. |
+| [ADR-021](ADR-021-HISTORY-LISTS.md) | 2026-12-09 | Per-script history lists appended with a RocksDB merge operator (schema v2); full script hash kept, from-zero index. |
 
 New decisions that change architecture should be added here with the next
 number and linked from `../HANDOFF.md` or `../FEATURES.md` when they change
