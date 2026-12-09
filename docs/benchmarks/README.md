@@ -12,6 +12,7 @@ index.
 | [F1](F1.md) | 2026-11-02 | Bulk `blk*.dat` ingest on the F0 host (one coinbase per block). |
 | [F2](F2.md) | 2026-11-02 | From-zero startup, Core launch/wait and local pruned IBD (Spanish, alpha.10 base). |
 | [Provider qualification](provider-qualification.md) | 2026-11-19 | Published 29.26.1 and 29.26.2, 239 synthetic transactions, fresh caches and simulated providers. |
+| [Schema v2 on testnet4](schema-v2-testnet4.md) | 2026-12-09 | From-zero v1 vs v2 index at the same testnet4 tip: per-family SST and disk, processor/UTXO split. |
 
 Mainnet numbers live in the release notes and in `docs/TUNING.md` when they are
 measured on a real pruned node; they are not extrapolated from these files.

@@ -29,11 +29,19 @@ an actionable message; the index is built from zero.
   `cargo test --workspace`, `check-docs.sh`, and the `regtest`, `launch_core`
   and `snapshot` e2e suites, including `regtest` with the release binary.
   `shellcheck` runs in CI (not installed on this host).
-- Pending on `debian-n100` (owner will drive): from-zero index size and IBD
-  time on testnet4/signet/mainnet vs v1, size at the tip after compaction,
-  and then `recovery`, `pruned_ibd`, `multi_instance`, Sparrow and Electrum
-  1.6/1.7. This is the acceptance run for the release; the >=35 % result goes
-  to AUD-130/TUNING when available.
+- Testnet4 acceptance (2026-12-09, debian-n100): index 3.90 -> 2.97 GB
+  (−24.0 %), `history` −37.8 %, `tx_occurrences` −66.5 %; the unchanged
+  `utxo`+`utxo_by_script` are 2.0 GB of the remaining index, so the ≥35 %
+  overall gate is **not met on testnet4**. Mainnet is pending. See
+  [`benchmarks/schema-v2-testnet4.md`](benchmarks/schema-v2-testnet4.md).
+- Next levers if the result is kept: the UTXO families now dominate; the
+  32-byte script key in `history` (AUD-130's 16-byte prefix needs the decoy
+  pool) and zstd bottommost.
+- Pending: from-zero size and IBD time on mainnet vs v1, then `recovery`,
+  `pruned_ibd`, `multi_instance`, Sparrow and Electrum 1.6/1.7.
+- AUD-203 (P1): SIGTERM does not stop `run` while the provider gate retries
+  with a pruned Core; reproduced with Tor off; workaround
+  `public_servers.require_ready = false`.
 - AUD-198 stays open and diagnosable: `history` is still keyed by the full
   script hash and `doctor history` is now a single point read.
 
