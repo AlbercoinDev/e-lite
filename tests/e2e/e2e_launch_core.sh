@@ -37,7 +37,8 @@ CORE_PID="$(cat "$CORE/regtest/bitcoind.pid")"
 echo "parent $ELITE node $NODE core $CORE_PID"
 
 echo "== the node aborts (what a fatal internal error ends with) =="
-kill -ABRT "$NODE"
+# No core dump: this SIGABRT is deliberate and each core is ~420 KiB.
+( ulimit -c 0; kill -ABRT "$NODE" )
 wait_for 60 node_changed || fail "the node was not restarted" "$RUN/serve.log"
 wait_ready "$METRICS" "$RUN/serve.log"
 grep -q "ended abnormally (signal 6" "$RUN/serve.log" || fail "no supervisor line" "$RUN/serve.log"
