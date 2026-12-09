@@ -93,6 +93,29 @@ Each rule names where the detail is. Read it before touching that area.
 - Start indexing before the provider gate: a provider outage must not stop
   local progress.
 
+### Index format — `crates/el-model/src/codec.rs`, `crates/el-store/src/lib.rs`, `docs/adr/ADR-021-HISTORY-LISTS.md`
+
+- `SCHEMA_VERSION = 2` has **no migration**. The writer, the read-only doctor
+  open and the snapshot manifest require equality and refuse v1 with an
+  actionable message. Do not add a compatibility or conversion path.
+- `history` is one row per script, keyed by the **full 32-byte script hash**.
+  Values are append-only lists of 6-byte entries (40-bit `txnum` + one flags
+  byte). Append with the RocksDB merge operator; never read-modify-write on
+  the forward path, and never truncate the key: decoy selection
+  (`script_at_or_after`), `doctor history <hash>` and exact attribution read
+  the full hash back.
+- Register the merge operator on **every** open, including the read-only
+  `HistoryReader`; RocksDB fails on keys with pending operands otherwise.
+- Rewind truncates each touched script's list at the block's `txnum_base`;
+  `rewind_to` commits one block at a time, so the read sees the previous
+  commit.
+- `tx_occurrences` keys carry only the first 8 bytes of the txid; every
+  candidate must be verified against `txids.dat` (that is what keeps BIP30 and
+  prefix collisions exact).
+- Heights and positions come from the in-memory `blkinfo` loaded from
+  `blocks`; do not store them per history entry. The 40-bit `txnum` bound is
+  enforced in the codec, not assumed.
+
 ### Memory and tuning — `bin/e-lite/src/tuning/`, `docs/TUNING.md`
 
 - The budget is fitted to **available** RAM. An explicit fraction is never

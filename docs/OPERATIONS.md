@@ -25,7 +25,8 @@ e-lite run --network signet --prune-mib 1
 
 Disk guidance: the acceptance harness needs ≥15 GiB on signet and ≥20 GiB on
 testnet4 for a from-zero **test**; those are test thresholds, not a capacity
-guarantee. A mainnet index is ~260 GiB before Core's own datadir. Use
+guarantee. The v1 mainnet index was ~260 GiB before Core's own datadir; the
+schema v2 list layout is pending its from-zero measurement. Use
 `[pruning] min_free_gib` and a separate index disk for production.
 
 ## Modes
@@ -399,6 +400,22 @@ dmesg -T | grep -i -E 'oom|killed process'
 
 If the process is OOM-killed, lower `cache_mib`/`readers` or set
 `adaptive = false` while testing.
+
+### Schema v2: a fresh index is required
+
+Schema v2 stores `history` as one append list per script (ADR-021). **There is
+no migration.** A v1 database, a v1 snapshot and `doctor` on a v1 database fail
+with a message that says so; nothing is rewritten. To move a node to v2:
+
+1. Stop e-lite (and the managed Core, if any).
+2. Move or delete `<data-dir>/<network>/` (the index and `txids.dat`). Keep
+   Core's datadir and every key: they are outside the index.
+3. Start e-lite and index from zero. The time and size are the from-zero
+   measurements the release is waiting for.
+4. To go back, use the v1 binary and a v1 index or snapshot; a v2 index is
+   refused by v1.
+
+`e-lite status` while stopped prints the schema error instead of guessing.
 
 ## Tuning
 

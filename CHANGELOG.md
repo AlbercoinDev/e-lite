@@ -1,5 +1,28 @@
 # Changelog
 
+## Unreleased — schema v2 (history lists)
+
+- **The index format changes. There is no migration.** A v1 database, a v1
+  snapshot manifest and `doctor` on a v1 database are refused with a message
+  that asks for a fresh index. `main` keeps schema v1 until this branch ships.
+- `history` is now one RocksDB row per script: the full 32-byte script hash as
+  the key and an append-only list of 6-byte entries (40-bit `txnum` plus a
+  flags byte) as the value. A RocksDB merge operator appends one operand per
+  touched script per block, so the forward path never reads before writing;
+  a reorg truncates the list at the block's `txnum_base`.
+- The entry keeps only the "spent from this script in this transaction" bit,
+  which is what `outpoint_status` uses; `received_sat`/`spent_sat` are no
+  longer stored (balances and listunspent come from the UTXO set).
+- `tx_occurrences` stores `txid[0..8] + txnum` (13 bytes); every candidate is
+  verified against `txids.dat`, which also covers BIP30. Heights and positions
+  are resolved from an in-memory `txnum_base` per block loaded from `blocks`.
+- Decoy selection, `doctor history <hash>` and exact per-script attribution
+  are unchanged: the full script hash stays in the key.
+- Index size is expected to drop substantially (the equivalent Fulcrum design
+  is 102-135 GB on mainnet). The exact v2 size and IBD time are measured from
+  zero on testnet4, signet and mainnet before any release; docs keep the v1
+  figure until then.
+
 ## 0.1.0-alpha.29.26.4 — 2026-11-19
 
 - Built-in wallet banner: the `READY`/`FULLY SYNCED` box is 50 columns wide,

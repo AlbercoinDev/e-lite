@@ -20,8 +20,9 @@ e-lite --version
 - `python3` for query/report scripts.
 - Free disk: regtest <1 GiB. For a from-zero **test**, signet ≥15 GiB and
   testnet4 ≥20 GiB; these are the acceptance harness minimums, not a capacity
-  guarantee. Size a mainnet node from the index (~260 GiB) plus Core's own
-  datadir; see [`TUNING.md`](TUNING.md).
+  guarantee. Size a mainnet node from the index plus Core's own datadir: the
+  v1 index was ~260 GiB and schema v2 is pending its from-zero measurement;
+  see [`TUNING.md`](TUNING.md).
 - For a pruned from-zero IBD: local Core owned by e-lite and read access to its
   `blocks/` directory.
 

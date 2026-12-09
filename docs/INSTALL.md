@@ -21,8 +21,10 @@ a `.deb`, and an installer/updater script. The installer never edits
 - The e-lite index directory on a filesystem with enough free space. For a
   from-zero **test**, the acceptance harness requires ≥15 GiB on signet and
   ≥20 GiB on testnet4; those are test thresholds, not a capacity guarantee.
-  Size a mainnet node from the index (~260 GiB) plus Core's datadir; see
-  [`TUNING.md`](TUNING.md).
+  Size a mainnet node from the index plus Core's datadir. The v1 index was
+  ~260 GiB; schema v2 (one history list per script) is materially smaller but
+  its exact size is pending the from-zero measurement, so size from a test run
+  on the target disk; see [`TUNING.md`](TUNING.md).
 - For a from-zero pruned IBD: e-lite and Core on the same host, e-lite owning
   the Core process, and read access to Core's `blocks/` directory (including
   `xor.dat`).

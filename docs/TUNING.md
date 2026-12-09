@@ -129,7 +129,8 @@ Two different budgets are reported and must not be confused:
 
 Indexes and bloom filters stay outside the data block cache for read speed, so
 their memory (`rocksdb.estimate-table-readers-mem`) is reported separately. On a
-260 GiB index and with `max_open_files = 8192` that block can be 4-6 GiB; it
+mainnet-sized index (v1 was ~260 GiB; schema v2 is pending measurement) and
+with `max_open_files = 8192` that block can be 4-6 GiB; it
 must appear in `/status.memory`. Lower it with `[index] max_open_files` when
 memory is tight (2048/4096 on 8/16 GiB) and A/B it against the cache.
 

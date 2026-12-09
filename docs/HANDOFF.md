@@ -1,6 +1,6 @@
 # Session handoff
 
-**Updated:** 2026-11-19 (alpha.29.26.4: wallet banner layout)
+**Updated:** 2026-12-09 (schema v2 branch: per-script history lists)
 **Release:** https://github.com/AlbercoinDev/e-lite/releases/tag/v0.1.0-alpha.29.26.4
 
 This is the short “where we are”. The invariants live in
@@ -9,6 +9,31 @@ current behaviour is the code plus `config.example.toml`. If this file
 conflicts with a newer commit, the newer commit wins; update this file.
 Per-release detail lives in [`CHANGELOG.md`](../CHANGELOG.md); this handoff
 keeps only what a new session needs.
+
+## In progress: schema v2 — history lists (2026-12-09)
+
+Branch `schema-v2-merge-history`, **not released**; `main` and the published
+binaries stay on schema v1. `SCHEMA_VERSION = 2` has **no migration**: a v1
+database, a v1 snapshot manifest and a read-only doctor open are refused with
+an actionable message; the index is built from zero.
+
+- `history` is one row per script (full 32-byte key) holding a list of 6-byte
+  `txnum`(u40)+flags entries, appended with a RocksDB associative merge
+  operator; rewind truncates at the block's `txnum_base`. Full hash kept, so
+  decoys and `doctor history` are unchanged. See
+  [`adr/ADR-021-HISTORY-LISTS.md`](adr/ADR-021-HISTORY-LISTS.md).
+- `tx_occurrences` is `txid[0..8] + txnum` (13 B), verified against
+  `txids.dat` (BIP30 included). Heights come from an in-memory `blkinfo`.
+- `utxo` and `utxo_by_script` are unchanged; zstd bottommost is still open.
+- Basic gates run on this host: `cargo fmt --check`, `clippy -D warnings`,
+  `cargo test --workspace`, `check-docs.sh`, `shellcheck`, and the
+  `regtest`, `launch_core` and `snapshot` e2e suites.
+- Pending on `debian-n100` (owner will drive): from-zero index size and IBD
+  time on testnet4/signet/mainnet vs v1, size at the tip after compaction,
+  and then `recovery`, `pruned_ibd`, `multi_instance`, Sparrow and Electrum
+  1.6/1.7. The release waits for the >=35 % measurement.
+- AUD-198 stays open and diagnosable: `history` is still keyed by the full
+  script hash and `doctor history` is now a single point read.
 
 ## Read order for a new session
 
@@ -133,8 +158,9 @@ only orientation for a new session.
   on the owner's node and decide the cause before any repair.
 - AUD-199: decide whether the cheap per-txid path needs witness
   authentication (measurement, cache provenance and migration plan first).
-- AUD-130 (schema v2/v3, index ~260 GiB → ~130-150 GiB): measure per-CF SST
-  size and row counts on the owner's node before writing code.
+- AUD-130: schema v2 is implemented on the branch; measure the from-zero
+  index (size after compaction and IBD time) on testnet4/signet/mainnet
+  against v1 before releasing, and keep the >=35 % gate.
 - AUD-129 cold-scan latency on HDD/SATA (prefix filters landed; mainnet
   latency not measured).
 

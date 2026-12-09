@@ -17,11 +17,12 @@ are just starting points.
 init             validate network/genesis against Core and create the database
 doctor           check config, Core, disk, ports, database and memory
 doctor history <scripthash>
-                 index rows and height range of one script (Electrum hash, as
-                 a wallet error shows it); read-only, works while e-lite runs
+                 history entries and height range of one script (Electrum hash,
+                 as a wallet error shows it); one point read, read-only, works
+                 while e-lite runs
 doctor history-top [N]
-                 the N scripts with the most index rows (default 20); one full
-                 read-only scan: minutes to an hour on mainnet
+                 the N scripts with the most history entries (default 20); one
+                 full read-only scan: minutes to an hour on mainnet
 index            index the active chain (--no-follow stops at tip)
 serve            serve Electrum from an already indexed database (works offline)
 run              index and serve in one process; waits for Core RPC
