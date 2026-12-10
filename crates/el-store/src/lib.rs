@@ -138,6 +138,16 @@ pub const CF_NAMES: [&str; 7] = [
     "undo",
 ];
 
+/// Largest data file. Bigger files mean fewer runs and less compaction
+/// overhead during a bulk ingest; 256 MiB keeps the level fan-out small
+/// without delaying the first compaction for too long.
+const TARGET_FILE_SIZE_BASE: u64 = 256 * 1024 * 1024;
+
+/// Upper levels stay on LZ4 for write throughput; the bottommost level holds
+/// most of the bytes and is written once, so it uses Zstd. RocksDB reads a
+/// database with mixed compression, so this is not a schema change.
+const BOTTOMMOST_COMPRESSION: DBCompressionType = DBCompressionType::Zstd;
+
 /// Families read by a prefix: the family and the prefix length. They get a
 /// fixed-prefix extractor so the bloom filter answers "this key has no rows in
 /// this SST" without a disk read (AUD-129). `history` is now a point lookup by
@@ -594,6 +604,11 @@ impl Store {
         opts.create_if_missing(true);
         opts.create_missing_column_families(true);
         opts.set_compression_type(DBCompressionType::Lz4);
+        opts.set_bottommost_compression_type(BOTTOMMOST_COMPRESSION);
+        // Size the levels from the actual data instead of a fixed fan-out:
+        // less space amplification and fewer rewrites once the index is large.
+        opts.set_level_compaction_dynamic_level_bytes(true);
+        opts.set_target_file_size_base(TARGET_FILE_SIZE_BASE);
         let max_buffers = store_opts.max_write_buffer_number.clamp(1, 6);
         let per_cf_write = per_cf_write_buffer_bytes(
             store_opts.write_buffer_total_bytes,
@@ -630,6 +645,9 @@ impl Store {
         for name in CF_NAMES {
             let mut cf_opts = Options::default();
             cf_opts.set_compression_type(DBCompressionType::Lz4);
+            cf_opts.set_bottommost_compression_type(BOTTOMMOST_COMPRESSION);
+            cf_opts.set_level_compaction_dynamic_level_bytes(true);
+            cf_opts.set_target_file_size_base(TARGET_FILE_SIZE_BASE);
             cf_opts.set_write_buffer_size(weighted_write_buffer(
                 store_opts.write_buffer_total_bytes,
                 name,
@@ -637,8 +655,9 @@ impl Store {
             ));
             cf_opts.set_max_write_buffer_number(max_buffers as i32);
             cf_opts.set_write_buffer_manager(&write_buffer_manager);
-            // Bulky sequential ingest: read compaction input in large chunks and
-            // keep level 1 big enough that compaction does not run constantly.
+            // Bulky sequential ingest: read compaction input in large chunks.
+            // With dynamic level bytes the level sizing follows the data; this
+            // base remains the documented level-1 target for a non-dynamic run.
             cf_opts.set_compaction_readahead_size(2 * 1024 * 1024);
             cf_opts.set_max_bytes_for_level_base(512 * 1024 * 1024);
             let mut table = BlockBasedOptions::default();

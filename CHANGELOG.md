@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+- Index size and compaction: the bottommost RocksDB level is now written with
+  Zstd (the upper levels stay on LZ4), levels are sized from the actual data
+  (`level_compaction_dynamic_level_bytes`) and SST files target 256 MiB
+  instead of the 64 MiB default. RocksDB reads a database with mixed
+  compression, so this is **not** a schema change and an existing index keeps
+  working; the space gain arrives as compactions rewrite old files. The
+  from-zero size and IBD benchmark are pending, so the v2 acceptance numbers
+  in `docs/benchmarks/schema-v2-testnet4.md` still describe the LZ4-only
+  default.
+
 ## 0.1.1-alpha.1.0 — 2026-12-09
 
 - **The index format changes. There is no migration.** A v1 database, a v1

@@ -460,6 +460,23 @@ the debt grow ~70 GiB/h at drain rates. `[index] background_jobs` still
 overrides the plan for A/B; compare the `pending_compaction` trend and
 commit/blk in the same phase before changing it back.
 
+### Compression and level sizing
+
+Every family is written with LZ4; the **bottommost** level is rewritten with
+Zstd, because it holds most of the bytes and is written once. The upper levels
+stay on LZ4 for write throughput. `level_compaction_dynamic_level_bytes` sizes
+the levels from the actual data instead of a fixed fan-out, and
+`target_file_size_base` is 256 MiB (the RocksDB default was 64 MiB), which
+means fewer runs and less compaction overhead at the same data size.
+
+RocksDB reads a database whose files use different compression, so this is
+**not** a schema change and an existing index keeps working. The space gain
+appears as compactions rewrite old LZ4 files with Zstd; the CPU cost is paid on
+the bottommost compactions, which are the least frequent. Measure it from zero
+before quoting a size: the v2 acceptance numbers in
+`benchmarks/schema-v2-testnet4.md` were measured with the previous LZ4-only
+default.
+
 ### Measured on a real mainnet IBD with defaults (2026-11-08)
 
 These two sections are reference points from those hosts and dates, not
