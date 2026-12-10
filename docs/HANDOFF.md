@@ -34,14 +34,21 @@ an actionable message; the index is built from zero.
   `utxo`+`utxo_by_script` are 2.0 GB of the remaining index, so the ≥35 %
   overall gate is **not met on testnet4**. Mainnet is pending. See
   [`benchmarks/schema-v2-testnet4.md`](benchmarks/schema-v2-testnet4.md).
-- Next levers if the result is kept: the UTXO families now dominate; the
-  32-byte script key in `history` (AUD-130's 16-byte prefix needs the decoy
-  pool) and zstd bottommost.
+- Next levers: the UTXO families now dominate. Branch `perf/size-compaction`
+  (commit `57964ab`) already enables bottommost Zstd, dynamic level bytes and
+  256 MiB SST files; the from-zero measurement is pending. The 32-byte script
+  key in `history` (AUD-130's 16-byte prefix) stays: the decoy picker,
+  `doctor history` and exact attribution need it.
 - Pending: from-zero size and IBD time on mainnet vs v1, then `recovery`,
   `pruned_ibd`, `multi_instance`, Sparrow and Electrum 1.6/1.7.
 - AUD-203 (P1): SIGTERM does not stop `run` while the provider gate retries
   with a pruned Core; reproduced with Tor off; workaround
   `public_servers.require_ready = false`.
+- AUD-204 (P1): SIGTERM during a mainnet bulk catch-up (10 h 38 min, pruned
+  Core, managed Tor, `require_ready = false`) stopped Core and Tor but left
+  the node probing providers and the governor retrying a dead SOCKS proxy for
+  more than two minutes; SIGKILL was needed. Schema v3 keeps this path, so its
+  acceptance must include a SIGTERM check with a pruned Core and Tor stopped.
 - AUD-198 stays open and diagnosable: `history` is still keyed by the full
   script hash and `doctor history` is now a single point read.
 
