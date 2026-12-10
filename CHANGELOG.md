@@ -12,6 +12,13 @@
   in `docs/benchmarks/schema-v2-testnet4.md` still describe the LZ4-only
   default.
 
+- New `e-lite compact` command: forces a bottommost rewrite of every column
+  family (Zstd bottommost, LZ4 above) and drops obsolete versions and
+  tombstones. Measured on the testnet4 index: -15.7 % SST with LZ4 and
+  -27.0 % with the bottommost Zstd default, without a schema change. The
+  service must be stopped; the command prints per-family before/after bytes
+  and verifies that the committed tip did not change.
+
 ## 0.1.1-alpha.1.0 — 2026-12-09
 
 - **The index format changes. There is no migration.** A v1 database, a v1

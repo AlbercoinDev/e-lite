@@ -27,6 +27,8 @@ index            index the active chain (--no-follow stops at tip)
 serve            serve Electrum from an already indexed database (works offline)
 run              index and serve in one process; waits for Core RPC
 status           print health (HTTP if running, database if stopped)
+compact          rewrite every SST at the bottommost level with Zstd and drop
+                 obsolete versions (stop e-lite first; needs free space)
 core status      show the Core supervisor state and RPC reachability
 core logs        print the last 50 lines of a Core launched by e-lite
 onion show       show the Tor onion address, ports and managed-Tor state

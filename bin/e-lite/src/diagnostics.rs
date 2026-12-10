@@ -972,6 +972,71 @@ pub(crate) fn bind_ok(addr: &str) -> bool {
     std::net::TcpListener::bind(addr).is_ok()
 }
 
+/// Settling compaction: rewrite every family at the bottommost level with the
+/// current options (Zstd) and drop obsolete versions/tombstones. A plain
+/// `compact_range` on files already at the last level is a trivial move, so
+/// the store forces it. The service must be stopped: this takes the write
+/// lock and needs free space for the rewritten SSTs.
+pub(crate) fn cmd_compact(cfg: &Config, chain: Chain) -> R<()> {
+    let store = match open_store(cfg, chain) {
+        Ok(s) => s,
+        Err(e) => {
+            let msg = e.to_string();
+            if msg.to_ascii_lowercase().contains("lock") {
+                return fail("e-lite is running; stop it before `e-lite compact`");
+            }
+            return Err(e);
+        }
+    };
+    let tip = store.committed_tip()?;
+    let tip_text = tip
+        .as_ref()
+        .map(|t| format!("height {} txnum {}", t.height, t.txnum))
+        .unwrap_or_else(|| "empty".to_string());
+    let before = store.compaction_stats();
+    let before_cf = store.cf_sst_bytes()?;
+    println!(
+        "compacting {} at {} ({tip_text})",
+        chain.name(),
+        cfg.data_dir(chain).display()
+    );
+    for (name, bytes) in &before_cf {
+        println!("  before {name:<15} {bytes:>14}");
+    }
+    println!(
+        "  before total {} SST, {} pending compaction bytes",
+        before.sst_files_bytes, before.pending_compaction_bytes
+    );
+    let started = std::time::Instant::now();
+    store.compact_all()?;
+    let elapsed = started.elapsed();
+    let after = store.compaction_stats();
+    let after_cf = store.cf_sst_bytes()?;
+    for ((name, before), (_, after)) in before_cf.iter().zip(after_cf.iter()) {
+        println!(
+            "  after  {name:<15} {after:>14}  ({:+} bytes)",
+            *after as i128 - *before as i128
+        );
+    }
+    println!(
+        "  after total {} SST ({} bytes freed), {} pending, {:.1}s",
+        after.sst_files_bytes,
+        before.sst_files_bytes.saturating_sub(after.sst_files_bytes),
+        after.pending_compaction_bytes,
+        elapsed.as_secs_f64()
+    );
+    let after_tip = store.committed_tip()?;
+    if after_tip
+        .as_ref()
+        .map(|t| (t.height, t.txnum, t.block_hash))
+        != tip.as_ref().map(|t| (t.height, t.txnum, t.block_hash))
+    {
+        return fail("the committed tip changed while compacting");
+    }
+    println!("tip unchanged: {tip_text}");
+    Ok(())
+}
+
 pub(crate) fn cmd_status(cfg: &Config, chain: Chain, as_json: bool) -> R<()> {
     if cfg.metrics.enabled {
         if let Ok(body) = http_get(&cfg.metrics.listen, "/status") {

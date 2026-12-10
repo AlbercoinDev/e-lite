@@ -12,6 +12,7 @@ pub(crate) enum Command {
     Serve,
     Run,
     Status,
+    Compact,
     ExportSnapshot,
     ImportSnapshot,
     ExportIdentity,
@@ -407,6 +408,7 @@ pub(crate) fn parse_args_from(argv: impl IntoIterator<Item = String>) -> R<Args>
                     "serve" => Command::Serve,
                     "run" => Command::Run,
                     "status" => Command::Status,
+                    "compact" => Command::Compact,
                     "core" => Command::Core,
                     "onion" => Command::Onion,
                     "cache" => Command::Cache,
@@ -445,6 +447,9 @@ COMMANDS:
     serve            serve Electrum queries from an already indexed database
     run              index and serve in one process (recommended; waits for Core)
     status           print health (via local HTTP, or the database if stopped)
+    compact          rewrite every SST at the bottommost level with Zstd and
+                     drop obsolete versions (stop e-lite first; needs free
+                     space for the rewrite)
     core status      show the Core supervisor state and RPC reachability
     core logs        print the last 50 lines of a Core launched by e-lite
     onion show       print the Tor onion address and managed-Tor state

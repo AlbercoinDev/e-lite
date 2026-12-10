@@ -11,9 +11,9 @@ use el_model::{
 };
 use rocksdb::statistics::{Histogram, StatsLevel, Ticker};
 use rocksdb::{
-    BlockBasedOptions, Cache, ColumnFamilyDescriptor, DBCompressionType, DBIteratorWithThreadMode,
-    Direction, IteratorMode, MergeOperands, Options, ReadOptions, SliceTransform, WriteBatch,
-    WriteBufferManager, WriteOptions, DB,
+    BlockBasedOptions, BottommostLevelCompaction, Cache, ColumnFamilyDescriptor, CompactOptions,
+    DBCompressionType, DBIteratorWithThreadMode, Direction, IteratorMode, MergeOperands, Options,
+    ReadOptions, SliceTransform, WriteBatch, WriteBufferManager, WriteOptions, DB,
 };
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -1559,6 +1559,37 @@ impl Store {
         }
     }
 
+    /// Force a bottommost rewrite of every column family. A plain
+    /// `compact_range` on files that are already at the last level is a
+    /// trivial move and does not recompress them; `Force` rewrites them, so
+    /// obsolete versions and tombstones are dropped and the bottommost Zstd
+    /// settings are applied. `e-lite compact` runs this with the service
+    /// stopped.
+    pub fn compact_all(&self) -> Result<()> {
+        let mut opts = CompactOptions::default();
+        opts.set_bottommost_level_compaction(BottommostLevelCompaction::Force);
+        for name in CF_NAMES {
+            let cf = self.cf(name)?;
+            self.db
+                .compact_range_cf_opt(cf, None::<&[u8]>, None::<&[u8]>, &opts);
+        }
+        Ok(())
+    }
+
+    /// SST bytes per family, for the before/after report of `compact`.
+    pub fn cf_sst_bytes(&self) -> Result<Vec<(&'static str, u64)>> {
+        let mut out = Vec::with_capacity(CF_NAMES.len());
+        for name in CF_NAMES {
+            let cf = self.cf(name)?;
+            let bytes = self
+                .db
+                .property_int_value_cf(cf, "rocksdb.total-sst-files-size")?
+                .unwrap_or(0);
+            out.push((name, bytes));
+        }
+        Ok(out)
+    }
+
     /// Memory held by table indexes and bloom filters. They live outside the
     /// data block cache, so a budget that ignores them is not a real budget.
     /// Summed over every CF; zero means "not measured" when the property is
@@ -1827,6 +1858,49 @@ mod tests {
         let cf = s.cf_stats();
         assert_eq!(cf.len(), CF_NAMES.len());
         assert!(cf.iter().all(|row| row.6), "{cf:?}");
+    }
+
+    #[test]
+    fn compact_all_rewrites_and_keeps_every_family() {
+        let _guard = serial();
+        let dir = tmp("compact-all");
+        let script = ScriptHash::from_script(b"\x53");
+        let txid = Hash32::from_hex(&"55".repeat(32)).unwrap();
+        let op = Outpoint { txid, vout: 2 };
+        let val = UtxoValue {
+            value_sat: 777,
+            script_hash: script,
+            creation_height: 0,
+            coinbase: false,
+        };
+        {
+            let s = Store::open(&dir).unwrap();
+            let mut b = Store::batch();
+            put_block_at(&s, &mut b, 0, 0, 1);
+            s.put_utxo(&mut b, &op, &val).unwrap();
+            s.merge_history(&mut b, script, &codec::history_entry(0, 0).unwrap())
+                .unwrap();
+            s.put_occurrence(&mut b, txid, 0).unwrap();
+            let tip = IndexedTip {
+                height: 0,
+                block_hash: Hash32([0u8; 32]),
+                schema_version: SCHEMA_VERSION,
+                txnum: 1,
+            };
+            s.commit(b, &tip, &[txid]).unwrap();
+            s.sync_blkinfo(0);
+            assert_eq!(s.cf_sst_bytes().unwrap().len(), CF_NAMES.len());
+            // The real command uses the same entry point; `Force` must not lose
+            // a row and must leave the families readable.
+            s.compact_all().unwrap();
+        }
+        let s = Store::open(&dir).unwrap();
+        assert_eq!(s.committed_tip().unwrap().unwrap().txnum, 1);
+        assert_eq!(s.get_utxo(&op).unwrap().unwrap(), val);
+        assert_eq!(s.history_for_script(script).unwrap().len(), 1);
+        assert_eq!(s.occurrences(txid).unwrap().len(), 1);
+        assert_eq!(s.cf_sst_bytes().unwrap().len(), CF_NAMES.len());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

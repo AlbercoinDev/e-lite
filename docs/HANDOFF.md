@@ -36,9 +36,11 @@ an actionable message; the index is built from zero.
   [`benchmarks/schema-v2-testnet4.md`](benchmarks/schema-v2-testnet4.md).
 - Next levers: the UTXO families now dominate. Branch `perf/size-compaction`
   (commit `57964ab`) already enables bottommost Zstd, dynamic level bytes and
-  256 MiB SST files; the from-zero measurement is pending. The 32-byte script
-  key in `history` (AUD-130's 16-byte prefix) stays: the decoy picker,
-  `doctor history` and exact attribution need it.
+  256 MiB SST files; the from-zero measurement is pending. `e-lite compact`
+  forces the bottommost rewrite that applies Zstd to an existing index and
+  drops tombstones (measured: -15.7 % SST with LZ4, -27.0 % with Zstd). The
+  32-byte script key in `history` (AUD-130's 16-byte prefix) stays: the decoy
+  picker, `doctor history` and exact attribution need it.
 - Pending: from-zero size and IBD time on mainnet vs v1, then `recovery`,
   `pruned_ibd`, `multi_instance`, Sparrow and Electrum 1.6/1.7.
 - AUD-203 (P1): SIGTERM does not stop `run` while the provider gate retries

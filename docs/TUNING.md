@@ -472,10 +472,11 @@ means fewer runs and less compaction overhead at the same data size.
 RocksDB reads a database whose files use different compression, so this is
 **not** a schema change and an existing index keeps working. The space gain
 appears as compactions rewrite old LZ4 files with Zstd; the CPU cost is paid on
-the bottommost compactions, which are the least frequent. Measure it from zero
-before quoting a size: the v2 acceptance numbers in
-`benchmarks/schema-v2-testnet4.md` were measured with the previous LZ4-only
-default.
+the bottommost compactions, which are the least frequent. An existing index
+does not shrink by itself: stop e-lite and run `e-lite compact` to force the
+bottommost rewrite. Measure it from zero before quoting a size: the v2
+acceptance numbers in `benchmarks/schema-v2-testnet4.md` were measured with the
+previous LZ4-only default.
 
 ### Measured on a real mainnet IBD with defaults (2026-11-08)
 

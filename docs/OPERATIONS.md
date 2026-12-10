@@ -437,6 +437,28 @@ pkill -USR1 -o -f 'e-lite run'   # -o: the watching parent, which passes it on
 Cold fields (`prune_mib`, `block_source`, `reorg_window`, data dir/network)
 require restart. Full details in [`TUNING.md`](TUNING.md).
 
+## Settling compaction
+
+A from-zero index can finish with obsolete versions and level-5 files that
+RocksDB has not reclaimed even when `pending_compaction_bytes` is 0. Stop
+e-lite and run:
+
+```bash
+e-lite compact --network mainnet --allow-mainnet
+```
+
+It forces a bottommost rewrite of every family with the current options
+(Zstd bottommost, LZ4 above), so old LZ4 files are recompressed and
+tombstones are dropped. On testnet4 (2.9 GB, 4 jobs) it took 5-6 minutes and
+reduced the SSTs by 15.7 % with LZ4 and 27.0 % with the bottommost Zstd
+default; on mainnet it is hours and I/O-bound. It needs free space for the
+rewritten files (roughly the largest family) and takes the database lock, so
+the service must be stopped. A plain `compact_range` would be a trivial move
+on files already at the last level; the command forces it.
+
+The command prints per-family before/after bytes and refuses to continue if
+the committed tip changes.
+
 ## Logs
 
 `run`, `index` and `serve` write the same lines shown on screen to
