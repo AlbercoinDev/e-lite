@@ -538,9 +538,10 @@ fn require_schema(format: Option<u32>, path: &Path) -> Result<()> {
         return Ok(());
     }
     Err(StoreError(format!(
-        "database schema v{format} but this build requires v{SCHEMA_VERSION}: schema v2 \
-         stores history as per-script lists and has no migration. This build will not \
-         open or modify that index; stop e-lite, move or delete {} and index again",
+        "database schema v{format} but this build requires v{SCHEMA_VERSION}: there is no \
+         migration, and v3 shortens tx_occurrences and drops the unused coinbase flag. \
+         This build will not open or modify that index; stop e-lite, move or delete {} \
+         and index again",
         path.display()
     )))
 }
@@ -846,9 +847,9 @@ impl Store {
         if let Some(tip) = self.committed_tip()? {
             if tip.schema_version != SCHEMA_VERSION {
                 return err(format!(
-                    "committed tip schema v{} but this build requires v{SCHEMA_VERSION}: \
-                     schema v2 has no migration and this build will not open or modify \
-                     that index; move or delete {} and index again",
+                    "committed tip schema v{} but this build requires v{SCHEMA_VERSION}: there is no \
+                     migration and this build will not open or modify that index; move or \
+                     delete {} and index again",
                     tip.schema_version,
                     self.path.display()
                 ));
@@ -993,7 +994,7 @@ impl Store {
     }
 
     /// `(height, tx_pos)` of every confirmed occurrence of `txid`, in chain
-    /// order. Keys carry only the first 8 bytes of the txid; every candidate
+    /// order. Keys carry only the first 5 bytes of the txid; every candidate
     /// is checked against the flat txid file, so a prefix collision (or the
     /// BIP30 duplicate) never returns another transaction.
     pub fn occurrences(&self, txid: Hash32) -> Result<Vec<(u32, u32)>> {
@@ -1226,7 +1227,7 @@ impl Store {
         Ok(out)
     }
 
-    pub fn utxos_for_script(&self, script: ScriptHash) -> Result<Vec<(Outpoint, u64, u32, bool)>> {
+    pub fn utxos_for_script(&self, script: ScriptHash) -> Result<Vec<(Outpoint, u64, u32)>> {
         let prefix = script.0.as_bytes();
         let mut out = Vec::new();
         for item in self.prefix_iter("utxo_by_script", prefix)? {
@@ -1235,8 +1236,8 @@ impl Store {
                 break;
             }
             let (_, op) = codec::parse_script_utxo_key(&k)?;
-            let (value, height, coinbase) = codec::parse_script_utxo_value(&v)?;
-            out.push((op, value, height, coinbase));
+            let (value, height) = codec::parse_script_utxo_value(&v)?;
+            out.push((op, value, height));
         }
         Ok(out)
     }
@@ -1871,7 +1872,6 @@ mod tests {
             value_sat: 777,
             script_hash: script,
             creation_height: 0,
-            coinbase: false,
         };
         {
             let s = Store::open(&dir).unwrap();
@@ -1916,7 +1916,6 @@ mod tests {
             value_sat: 12_345,
             script_hash: ScriptHash::from_script(b"\x52"),
             creation_height: 9,
-            coinbase: false,
         };
         let mut b = Store::batch();
         s.put_utxo(&mut b, &op, &val).unwrap();
@@ -2083,7 +2082,6 @@ mod tests {
             value_sat: 5000,
             script_hash: script,
             creation_height: 3,
-            coinbase: false,
         };
         let mut b = Store::batch();
         put_block_at(&s, &mut b, 0, 0, 1);
@@ -2190,7 +2188,7 @@ mod tests {
         let s = Store::open(&dir).unwrap();
         let txid_a = Hash32([0x55; 32]);
         let mut txid_b = txid_a;
-        txid_b.0[31] = 0x56; // same first 8 bytes
+        txid_b.0[31] = 0x56; // same first 5 bytes
         assert_eq!(txid_a.as_bytes()[..8], txid_b.as_bytes()[..8]);
 
         let mut b = Store::batch();
@@ -2235,7 +2233,7 @@ mod tests {
             Ok(_) => panic!("a schema v1 database must be refused"),
             Err(e) => e.to_string(),
         };
-        assert!(err.contains("requires v2"), "{err}");
+        assert!(err.contains("requires v3"), "{err}");
         assert!(err.contains("no migration"), "{err}");
         assert!(err.contains("will not open or modify"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);

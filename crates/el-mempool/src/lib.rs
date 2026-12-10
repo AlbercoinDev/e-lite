@@ -582,7 +582,6 @@ mod tests {
                     value_sat: 1000,
                     script_hash: script_a,
                     creation_height: 1,
-                    coinbase: false,
                 },
             )
             .unwrap();
@@ -643,7 +642,6 @@ mod tests {
             value_sat: 1000,
             script_hash: script,
             creation_height: 1,
-            coinbase: false,
         };
         let tip = |h: u32| IndexedTip {
             height: h,

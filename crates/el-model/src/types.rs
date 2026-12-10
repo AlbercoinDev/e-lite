@@ -101,7 +101,6 @@ pub struct UtxoValue {
     pub value_sat: u64,
     pub script_hash: ScriptHash,
     pub creation_height: u32,
-    pub coinbase: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

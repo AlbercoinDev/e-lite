@@ -15,7 +15,7 @@ The balance table also duplicated writes and could diverge from the UTXO set.
 - No `balances` table. Balance is always derived from spendable coins.
 
 ## Consequences
-- Two writes and two deletes per output (the second value is 13 bytes).
+- Two writes and two deletes per output (the second value is 12 bytes (13 before schema v3)).
 - No divergence invariant to maintain.
 - Balance for scripts with very many UTXOs is O(n); a cache can be added later
   if measurements demand it.

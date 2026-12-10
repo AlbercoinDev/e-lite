@@ -3,6 +3,10 @@
 **Updated:** 2026-12-09 (0.1.1-alpha.1.0: schema v2, history lists)
 **Release:** https://github.com/AlbercoinDev/e-lite/releases/tag/v0.1.1-alpha.1.0
 
+**Branch `perf/size-compaction` (unreleased):** settling compaction
+(`e-lite compact`) and schema v3: 5-byte `tx_occurrences` prefix, no `coinbase`
+flag in the UTXO values, `history` unchanged. No migration.
+
 This is the short “where we are”. The invariants live in
 [`AGENTS.md`](../AGENTS.md); the
 current behaviour is the code plus `config.example.toml`. If this file

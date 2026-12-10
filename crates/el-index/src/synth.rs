@@ -267,8 +267,8 @@ impl Iterator for ChainGen {
 
 #[derive(Default)]
 pub struct Oracle {
-    /// "txid:vout" -> (value, script_hex, height, coinbase)
-    utxos: HashMap<String, (u64, String, u32, bool)>,
+    /// "txid:vout" -> (value, script_hex, height)
+    utxos: HashMap<String, (u64, String, u32)>,
     /// script_hex -> [(height, pos, received, spent)]
     history: HashMap<String, Vec<(u32, u32, bool)>>,
     /// txid -> [(height, pos)]
@@ -297,7 +297,7 @@ impl Oracle {
                     "{}:{}",
                     input.previous_output.txid, input.previous_output.vout
                 );
-                let (value, script_hex, _, _) = self.utxos.remove(&key).unwrap_or_else(|| {
+                let (value, script_hex, _) = self.utxos.remove(&key).unwrap_or_else(|| {
                     let tid = input.previous_output.txid.to_string();
                     let near: Vec<_> = self
                         .utxos
@@ -324,7 +324,7 @@ impl Oracle {
                 }
                 self.utxos.insert(
                     format!("{txid}:{vout}"),
-                    (out.value.to_sat(), script_hex, height, coinbase),
+                    (out.value.to_sat(), script_hex, height),
                 );
             }
 
@@ -385,21 +385,21 @@ impl Oracle {
         }
 
         let mut scripts: HashSet<&String> = self.history.keys().collect();
-        scripts.extend(self.utxos.values().map(|(_, s, _, _)| s));
+        scripts.extend(self.utxos.values().map(|(_, s, _)| s));
         for script_hex in scripts {
             let sh = ScriptHash(Hash32::from_hex(script_hex)?);
             let mut got = store
                 .utxos_for_script(sh)
                 .map_err(|e| e.to_string())?
                 .into_iter()
-                .map(|(op, v, h, cb)| (format!("{}:{}", op.txid, op.vout), v, h, cb))
+                .map(|(op, v, h)| (format!("{}:{}", op.txid, op.vout), v, h))
                 .collect::<Vec<_>>();
             got.sort();
-            let mut want: Vec<(String, u64, u32, bool)> = self
+            let mut want: Vec<(String, u64, u32)> = self
                 .utxos
                 .iter()
-                .filter(|(_, (_, s, _, _))| s == script_hex)
-                .map(|(k, (v, _, h, cb))| (k.clone(), *v, *h, *cb))
+                .filter(|(_, (_, s, _))| s == script_hex)
+                .map(|(k, (v, _, h))| (k.clone(), *v, *h))
                 .collect();
             want.sort();
             if got != want {

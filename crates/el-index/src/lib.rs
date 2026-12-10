@@ -577,7 +577,6 @@ fn apply_inner(
                 value_sat,
                 script_hash,
                 creation_height: height,
-                coinbase,
             };
             store.put_utxo(batch, &op, &value)?;
             overlay.insert(op, value);
@@ -1052,7 +1051,6 @@ mod tests {
                         value_sat: i as u64,
                         script_hash: ScriptHash(Hash32([0x44; 32])),
                         creation_height: h,
-                        coinbase: false,
                     },
                 });
             }

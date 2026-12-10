@@ -19,6 +19,14 @@
   service must be stopped; the command prints per-family before/after bytes
   and verifies that the committed tip did not change.
 
+- **Schema v3 (no migration).** `tx_occurrences` keys keep only a 5-byte
+  txid prefix (10-byte rows; every candidate is still verified against
+  `txids.dat`), and the `utxo`/`utxo_by_script` values drop the unused
+  `coinbase` flag (44/12 bytes). `history` keeps the schema v2 6-byte format:
+  measured on the testnet4 index, 5-byte entries grow the Zstd SST by 4.47 %,
+  so the encoding is deliberately unchanged. The writer, doctor and snapshot
+  manifest refuse v1 and v2.
+
 ## 0.1.1-alpha.1.0 — 2026-12-09
 
 - **The index format changes. There is no migration.** A v1 database, a v1

@@ -52,7 +52,6 @@ fn fixture() -> (Fixture, ScriptHash, Hash32) {
         value_sat: 1000,
         script_hash: script,
         creation_height: 0,
-        coinbase: true,
     };
 
     let mut batch = Store::batch();
@@ -1218,7 +1217,6 @@ fn listunspent_follows_block_order_not_txid_order() {
                     value_sat: 5,
                     script_hash: script,
                     creation_height: 0,
-                    coinbase: false,
                 },
             )
             .unwrap();

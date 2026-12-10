@@ -81,7 +81,7 @@ available**.
 | Managed Tor + onion service | experimental | network plain/TLS ports; `e-lite onion show/reset`; Tor ends with e-lite however e-lite ends, and a Tor left by an older run is stopped at start |
 | Auto-generated TLS identity (local CA + leaf) | experimental | generated without Tor; SAN includes localhost, hostname and onion; reloaded on change |
 | Decoys and random source order | experimental | `decoys=1` per real external download (wallet or prefetch), served one at a time by a background thread outside the wallet's download slots, paused while a provider rate-limits; a decoy failure never cools a provider/peer; at most 32 owed (`/status.rawtx.decoys_pending`) |
-| History lists (schema v2) | experimental | one RocksDB row per script (full 32-byte key) with 6-byte `txnum`+flags entries appended by a merge operator; `tx_occurrences` is a 13-byte key verified against `txids.dat`; from-zero index, no migration |
+| History lists (schema v3) | experimental | one RocksDB row per script (full 32-byte key) with 6-byte `txnum`+flags entries appended by a merge operator; `tx_occurrences` is a 10-byte key (5-byte prefix) verified against `txids.dat`; UTXO values drop the unused `coinbase` flag; from-zero index, no migration |
 | Rawtx cache | experimental | 256 MiB default; verified transactions with merkle branch (whole blocks only for prune repair, max 64 MiB); last 8 external blocks in memory; `cache_dir` can point at tmpfs to avoid disk |
 | Electrum rate limit | experimental | 200 req/s, burst 5000 for every client; over-budget requests wait, never error; `0` disables |
 | Block hash/header/Merkle/witness validation | experimental | before serving/caching |

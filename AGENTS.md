@@ -95,9 +95,12 @@ Each rule names where the detail is. Read it before touching that area.
 
 ### Index format — `crates/el-model/src/codec.rs`, `crates/el-store/src/lib.rs`, `docs/adr/ADR-021-HISTORY-LISTS.md`
 
-- `SCHEMA_VERSION = 2` has **no migration**. The writer, the read-only doctor
-  open and the snapshot manifest require equality and refuse v1 with an
+- `SCHEMA_VERSION = 3` has **no migration**. The writer, the read-only doctor
+  open and the snapshot manifest require equality and refuse v1 and v2 with an
   actionable message. Do not add a compatibility or conversion path.
+- v3 keeps the v2 `history` layout; it shortens `tx_occurrences` to a 5-byte
+  txid prefix (10-byte rows) and drops the unused `coinbase` flag from the
+  `utxo`/`utxo_by_script` values.
 - `history` is one row per script, keyed by the **full 32-byte script hash**.
   Values are append-only lists of 6-byte entries (40-bit `txnum` + one flags
   byte). Append with the RocksDB merge operator; never read-modify-write on
@@ -109,7 +112,7 @@ Each rule names where the detail is. Read it before touching that area.
 - Rewind truncates each touched script's list at the block's `txnum_base`;
   `rewind_to` commits one block at a time, so the read sees the previous
   commit.
-- `tx_occurrences` keys carry only the first 8 bytes of the txid; every
+- `tx_occurrences` keys carry only the first 5 bytes of the txid; every
   candidate must be verified against `txids.dat` (that is what keeps BIP30 and
   prefix collisions exact).
 - Heights and positions come from the in-memory `blkinfo` loaded from

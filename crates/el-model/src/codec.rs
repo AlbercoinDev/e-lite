@@ -5,13 +5,13 @@ use crate::types::*;
 use sha2::{Digest, Sha256};
 use std::fmt;
 
-pub const SCHEMA_VERSION: u32 = 2;
+pub const SCHEMA_VERSION: u32 = 3;
 pub const UNDO_MAGIC: u32 = 0x454C_5544; // "ELUD"
 
 // Exact byte sizes of one undo entry per section. Keep writer and reader in
 // sync through these constants (a mismatch here previously made valid records
 // unreadable).
-pub const UNDO_SPENT_LEN: usize = 32 + 4 + 8 + 32 + 4 + 1; // 81
+pub const UNDO_SPENT_LEN: usize = 32 + 4 + 8 + 32 + 4; // 80
 pub const UNDO_CREATED_LEN: usize = 32 + 4 + 32; // 68
 pub const UNDO_HISTORY_LEN: usize = 32; // script hash, no height/position
 pub const UNDO_TXID_LEN: usize = 32;
@@ -111,7 +111,7 @@ pub fn parse_block_value(height: u32, buf: &[u8]) -> Result<BlockRecord> {
 // --------------------------------------------------------------------- history
 
 /// script(32). One row per script; the value is an append-only list of
-/// entries in transaction order (schema v2, AUD-130).
+/// entries in transaction order (schema v2 history layout, AUD-130).
 pub fn history_key(script: ScriptHash) -> [u8; 32] {
     *script.0.as_bytes()
 }
@@ -159,27 +159,25 @@ pub fn utxo_key(op: &Outpoint) -> [u8; 36] {
     out
 }
 
-/// value(8) + script(32) + creation_height(4) + coinbase(1)
-pub const UTXO_VALUE_LEN: usize = 45;
+/// value(8) + script(32) + creation_height(4)
+pub const UTXO_VALUE_LEN: usize = 44;
 
 pub fn utxo_value(v: &UtxoValue) -> [u8; UTXO_VALUE_LEN] {
     let mut out = [0u8; UTXO_VALUE_LEN];
     out[0..8].copy_from_slice(&v.value_sat.to_be_bytes());
     out[8..40].copy_from_slice(v.script_hash.0.as_bytes());
     out[40..44].copy_from_slice(&v.creation_height.to_be_bytes());
-    out[44] = u8::from(v.coinbase);
     out
 }
 
 pub fn parse_utxo_value(buf: &[u8]) -> Result<UtxoValue> {
     if buf.len() != UTXO_VALUE_LEN {
-        return err("utxo value must be 45 bytes");
+        return err("utxo value must be 44 bytes");
     }
     Ok(UtxoValue {
         value_sat: get_u64(buf, 0)?,
         script_hash: ScriptHash(get_hash(buf, 8)?),
         creation_height: get_u32(buf, 40)?,
-        coinbase: buf[44] != 0,
     })
 }
 
@@ -205,29 +203,30 @@ pub fn parse_script_utxo_key(buf: &[u8]) -> Result<(ScriptHash, Outpoint)> {
     ))
 }
 
-/// value(8) + height(4) + coinbase(1)
-pub const SCRIPT_UTXO_VALUE_LEN: usize = 13;
+/// value(8) + height(4)
+pub const SCRIPT_UTXO_VALUE_LEN: usize = 12;
 
 pub fn script_utxo_value(v: &UtxoValue) -> [u8; SCRIPT_UTXO_VALUE_LEN] {
     let mut out = [0u8; SCRIPT_UTXO_VALUE_LEN];
     out[0..8].copy_from_slice(&v.value_sat.to_be_bytes());
     out[8..12].copy_from_slice(&v.creation_height.to_be_bytes());
-    out[12] = u8::from(v.coinbase);
     out
 }
 
-pub fn parse_script_utxo_value(buf: &[u8]) -> Result<(u64, u32, bool)> {
+pub fn parse_script_utxo_value(buf: &[u8]) -> Result<(u64, u32)> {
     if buf.len() != SCRIPT_UTXO_VALUE_LEN {
-        return err("script utxo value must be 13 bytes");
+        return err("script utxo value must be 12 bytes");
     }
-    Ok((get_u64(buf, 0)?, get_u32(buf, 8)?, buf[12] != 0))
+    Ok((get_u64(buf, 0)?, get_u32(buf, 8)?))
 }
 
 // ----------------------------------------------------------------- occurrences
 
-/// txid prefix (first 8 bytes) + txnum (40 bits). Candidates are verified
-/// against `txids.dat`, which also handles BIP30 duplicates exactly.
-pub const OCCURRENCE_PREFIX_LEN: usize = 8;
+/// txid prefix (first 5 bytes) + txnum (40 bits). Candidates are verified
+/// against `txids.dat`, which also handles BIP30 duplicates exactly. Five
+/// bytes keep the false-candidate rate at ~0.14 % of lookups while saving
+/// three random bytes per transaction; the full txid decides.
+pub const OCCURRENCE_PREFIX_LEN: usize = 5;
 pub const OCCURRENCE_KEY_LEN: usize = OCCURRENCE_PREFIX_LEN + 5;
 
 pub fn occurrence_key(txid: Hash32, txnum: u64) -> Result<[u8; OCCURRENCE_KEY_LEN]> {
@@ -242,7 +241,7 @@ pub fn occurrence_key(txid: Hash32, txnum: u64) -> Result<[u8; OCCURRENCE_KEY_LE
 
 pub fn parse_occurrence_key(buf: &[u8]) -> Result<([u8; OCCURRENCE_PREFIX_LEN], u64)> {
     if buf.len() != OCCURRENCE_KEY_LEN {
-        return err("occurrence key must be 13 bytes");
+        return err("occurrence key must be 10 bytes");
     }
     let mut prefix = [0u8; OCCURRENCE_PREFIX_LEN];
     prefix.copy_from_slice(&buf[..OCCURRENCE_PREFIX_LEN]);
@@ -308,7 +307,6 @@ pub fn undo_value(r: &UndoRecord) -> Vec<u8> {
         push_u64(&mut out, s.utxo.value_sat);
         out.extend_from_slice(s.utxo.script_hash.0.as_bytes());
         push_u32(&mut out, s.utxo.creation_height);
-        out.push(u8::from(s.utxo.coinbase));
     }
 
     push_u32(&mut out, r.created.len() as u32);
@@ -351,10 +349,8 @@ pub fn parse_undo_value(buf: &[u8]) -> Result<UndoRecord> {
         return err("bad undo magic");
     }
     let schema = get_u32(body, 4)?;
-    if schema > SCHEMA_VERSION {
-        return err(format!(
-            "undo schema {schema} is newer than {SCHEMA_VERSION}"
-        ));
+    if schema != SCHEMA_VERSION {
+        return err(format!("undo schema {schema} is not {SCHEMA_VERSION}"));
     }
     let height = get_u32(body, 8)?;
     let block_hash = get_hash(body, 12)?;
@@ -381,15 +377,12 @@ pub fn parse_undo_value(buf: &[u8]) -> Result<UndoRecord> {
         off += 32;
         let creation_height = get_u32(body, off)?;
         off += 4;
-        let coinbase = body[off] != 0;
-        off += 1;
         spent.push(UndoSpent {
             outpoint,
             utxo: UtxoValue {
                 value_sat,
                 script_hash,
                 creation_height,
-                coinbase,
             },
         });
     }
@@ -475,7 +468,6 @@ mod tests {
                     value_sat: 1234,
                     script_hash: ScriptHash(Hash32::from_hex(&"33".repeat(32)).unwrap()),
                     creation_height: 7,
-                    coinbase: true,
                 },
             }],
             created: vec![UndoCreated {
@@ -533,7 +525,6 @@ mod tests {
                     value_sat: 1_000 + i as u64,
                     script_hash: ScriptHash(Hash32([0x11; 32])),
                     creation_height: i,
-                    coinbase: i % 2 == 0,
                 },
             });
         }
@@ -600,12 +591,26 @@ mod tests {
     }
 
     #[test]
+    fn schema_v3_widths_are_stable() {
+        assert_eq!(SCHEMA_VERSION, 3);
+        assert_eq!(OCCURRENCE_KEY_LEN, 10);
+        assert_eq!(UTXO_VALUE_LEN, 44);
+        assert_eq!(SCRIPT_UTXO_VALUE_LEN, 12);
+        assert_eq!(UNDO_SPENT_LEN, 80);
+        let txid = Hash32::from_hex(&"ab".repeat(32)).unwrap();
+        let key = occurrence_key(txid, 7).unwrap();
+        assert_eq!(key.len(), 10);
+        assert_eq!(&key[..5], &txid.as_bytes()[..5]);
+        assert_eq!(parse_occurrence_key(&key).unwrap(), ([0xab; 5], 7));
+    }
+
+    #[test]
     fn rejects_truncated_and_foreign_values() {
         assert!(parse_block_value(0, &[0u8; 10]).is_err());
         assert!(parse_history_entry(&[0u8; 5]).is_err());
-        assert!(parse_occurrence_key(&[0u8; 12]).is_err());
+        assert!(parse_occurrence_key(&[0u8; 9]).is_err());
         assert!(history_entry(HISTORY_TXNUM_MAX + 1, 0).is_err());
-        assert!(parse_utxo_value(&[0u8; 44]).is_err());
+        assert!(parse_utxo_value(&[0u8; 43]).is_err());
         assert!(parse_tip_value(&[0u8; 47]).is_err());
         // version newer than ours
         let mut tip = tip_value(&IndexedTip {

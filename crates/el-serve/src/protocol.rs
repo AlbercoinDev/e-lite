@@ -670,7 +670,7 @@ pub(crate) fn balance_value(shared: &Shared, script: ScriptHash) -> RpcResult<Va
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     // Confirmed balance ignores mempool events; the unconfirmed field carries
     // the mempool delta (which already subtracts spent confirmed UTXOs).
-    let confirmed: u64 = utxos.iter().map(|(_, v, _, _)| *v).sum();
+    let confirmed: u64 = utxos.iter().map(|(_, v, _)| *v).sum();
     Ok(json!({
         "confirmed": confirmed,
         "unconfirmed": mem.balance_delta(script),
@@ -692,13 +692,13 @@ pub(crate) fn listunspent_value(shared: &Shared, script: ScriptHash) -> RpcResul
     // position is looked up only where it matters: heights holding several
     // UTXOs of this script.
     let mut per_height: HashMap<u32, usize> = HashMap::new();
-    for (op, _, height, _) in &utxos {
+    for (op, _, height) in &utxos {
         if !mem.is_spent(op) {
             *per_height.entry(*height).or_default() += 1;
         }
     }
     let mut rows: Vec<(u32, u32, String, u32, u64)> = Vec::with_capacity(utxos.len());
-    for (op, value, height, _coinbase) in utxos {
+    for (op, value, height) in utxos {
         if mem.is_spent(&op) {
             continue;
         }
