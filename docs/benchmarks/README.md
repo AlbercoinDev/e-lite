@@ -13,6 +13,7 @@ index.
 | [F2](F2.md) | 2026-11-02 | From-zero startup, Core launch/wait and local pruned IBD (Spanish, alpha.10 base). |
 | [Provider qualification](provider-qualification.md) | 2026-11-19 | Published 29.26.1 and 29.26.2, 239 synthetic transactions, fresh caches and simulated providers. |
 | [Schema v2 on testnet4](schema-v2-testnet4.md) | 2026-12-09 | From-zero v1 vs v2 index at the same testnet4 tip: per-family SST and disk, processor/UTXO split. |
+| [Schema v3](schema-v3.md) | 2026-12-10 | Settled v2 measurements, v3 layout and the measured encoding deltas; from-zero mainnet pending. |
 | [Cold load with a pruned Core](cold-load-pruned-core.md) | 2026-12-09 | Cold Sparrow load with `prune_mib = 1` on testnet4: defaults vs history prefetch, JSON-RPC batches, Tor streams and block-only mode. |
 
 Mainnet numbers live in the release notes and in `docs/TUNING.md` when they are

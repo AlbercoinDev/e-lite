@@ -11,8 +11,8 @@ pub const UNDO_MAGIC: u32 = 0x454C_5544; // "ELUD"
 // Exact byte sizes of one undo entry per section. Keep writer and reader in
 // sync through these constants (a mismatch here previously made valid records
 // unreadable).
-pub const UNDO_SPENT_LEN: usize = 32 + 4 + 8 + 32 + 4; // 80
-pub const UNDO_CREATED_LEN: usize = 32 + 4 + 32; // 68
+pub const UNDO_SPENT_LEN: usize = 32 + 4 + 8 + 32 + 5; // 81
+pub const UNDO_CREATED_LEN: usize = 32 + 4 + 32 + 5; // 73
 pub const UNDO_HISTORY_LEN: usize = 32; // script hash, no height/position
 pub const UNDO_TXID_LEN: usize = 32;
 /// magic + schema + height + block_hash + four counts + checksum
@@ -54,6 +54,15 @@ fn get_u32(buf: &[u8], off: usize) -> Result<u32> {
     let mut a = [0u8; 4];
     a.copy_from_slice(&buf[off..off + 4]);
     Ok(u32::from_be_bytes(a))
+}
+
+fn get_u40(buf: &[u8], off: usize) -> Result<u64> {
+    if off + 5 > buf.len() {
+        return err("truncated u40");
+    }
+    let mut v = [0u8; 8];
+    v[3..8].copy_from_slice(&buf[off..off + 5]);
+    Ok(u64::from_be_bytes(v))
 }
 
 fn get_u64(buf: &[u8], off: usize) -> Result<u64> {
@@ -159,65 +168,62 @@ pub fn utxo_key(op: &Outpoint) -> [u8; 36] {
     out
 }
 
-/// value(8) + script(32) + creation_height(4)
-pub const UTXO_VALUE_LEN: usize = 44;
+/// value(8) + script(32) + creation_txnum(40 bits)
+pub const UTXO_VALUE_LEN: usize = 45;
 
 pub fn utxo_value(v: &UtxoValue) -> [u8; UTXO_VALUE_LEN] {
     let mut out = [0u8; UTXO_VALUE_LEN];
     out[0..8].copy_from_slice(&v.value_sat.to_be_bytes());
     out[8..40].copy_from_slice(v.script_hash.0.as_bytes());
-    out[40..44].copy_from_slice(&v.creation_height.to_be_bytes());
+    out[40..45].copy_from_slice(&v.creation_txnum.to_be_bytes()[3..8]);
     out
 }
 
 pub fn parse_utxo_value(buf: &[u8]) -> Result<UtxoValue> {
     if buf.len() != UTXO_VALUE_LEN {
-        return err("utxo value must be 44 bytes");
+        return err("utxo value must be 45 bytes");
     }
     Ok(UtxoValue {
         value_sat: get_u64(buf, 0)?,
         script_hash: ScriptHash(get_hash(buf, 8)?),
-        creation_height: get_u32(buf, 40)?,
+        creation_txnum: get_u40(buf, 40)?,
     })
 }
 
-/// script(32) + txid(32) + vout(4)
-pub fn script_utxo_key(script: ScriptHash, op: &Outpoint) -> [u8; 68] {
-    let mut out = [0u8; 68];
+/// script(32) + creation_txnum(40 bits) + vout(4)
+pub fn script_utxo_key(script: ScriptHash, txnum: u64, vout: u32) -> [u8; 41] {
+    let mut out = [0u8; 41];
     out[0..32].copy_from_slice(script.0.as_bytes());
-    out[32..64].copy_from_slice(op.txid.as_bytes());
-    out[64..68].copy_from_slice(&op.vout.to_be_bytes());
+    out[32..37].copy_from_slice(&txnum.to_be_bytes()[3..8]);
+    out[37..41].copy_from_slice(&vout.to_be_bytes());
     out
 }
 
-pub fn parse_script_utxo_key(buf: &[u8]) -> Result<(ScriptHash, Outpoint)> {
-    if buf.len() != 68 {
-        return err("script utxo key must be 68 bytes");
+pub fn parse_script_utxo_key(buf: &[u8]) -> Result<(ScriptHash, u64, u32)> {
+    if buf.len() != 41 {
+        return err("script utxo key must be 41 bytes");
     }
     Ok((
         ScriptHash(get_hash(buf, 0)?),
-        Outpoint {
-            txid: get_hash(buf, 32)?,
-            vout: get_u32(buf, 64)?,
-        },
+        get_u40(buf, 32)?,
+        get_u32(buf, 37)?,
     ))
 }
 
-/// value(8) + height(4)
-pub const SCRIPT_UTXO_VALUE_LEN: usize = 12;
+/// value(8). The creation height is derived from the txnum via `blkinfo`.
+pub const SCRIPT_UTXO_VALUE_LEN: usize = 8;
 
 pub fn script_utxo_value(v: &UtxoValue) -> [u8; SCRIPT_UTXO_VALUE_LEN] {
     let mut out = [0u8; SCRIPT_UTXO_VALUE_LEN];
     out[0..8].copy_from_slice(&v.value_sat.to_be_bytes());
-    out[8..12].copy_from_slice(&v.creation_height.to_be_bytes());
     out
 }
 
-pub fn parse_script_utxo_value(buf: &[u8]) -> Result<(u64, u32)> {
+pub fn parse_script_utxo_value(buf: &[u8]) -> Result<u64> {
     if buf.len() != SCRIPT_UTXO_VALUE_LEN {
-        return err("script utxo value must be 12 bytes");
+        return err("script utxo value must be 8 bytes");
     }
-    Ok((get_u64(buf, 0)?, get_u32(buf, 8)?))
+    get_u64(buf, 0)
 }
 
 // ----------------------------------------------------------------- occurrences
@@ -306,7 +312,7 @@ pub fn undo_value(r: &UndoRecord) -> Vec<u8> {
         push_u32(&mut out, s.outpoint.vout);
         push_u64(&mut out, s.utxo.value_sat);
         out.extend_from_slice(s.utxo.script_hash.0.as_bytes());
-        push_u32(&mut out, s.utxo.creation_height);
+        out.extend_from_slice(&s.utxo.creation_txnum.to_be_bytes()[3..8]);
     }
 
     push_u32(&mut out, r.created.len() as u32);
@@ -314,6 +320,7 @@ pub fn undo_value(r: &UndoRecord) -> Vec<u8> {
         out.extend_from_slice(c.outpoint.txid.as_bytes());
         push_u32(&mut out, c.outpoint.vout);
         out.extend_from_slice(c.script_hash.0.as_bytes());
+        out.extend_from_slice(&c.txnum.to_be_bytes()[3..8]);
     }
 
     push_u32(&mut out, r.history.len() as u32);
@@ -375,14 +382,14 @@ pub fn parse_undo_value(buf: &[u8]) -> Result<UndoRecord> {
         off += 8;
         let script_hash = ScriptHash(get_hash(body, off)?);
         off += 32;
-        let creation_height = get_u32(body, off)?;
-        off += 4;
+        let creation_txnum = get_u40(body, off)?;
+        off += 5;
         spent.push(UndoSpent {
             outpoint,
             utxo: UtxoValue {
                 value_sat,
                 script_hash,
-                creation_height,
+                creation_txnum,
             },
         });
     }
@@ -404,9 +411,12 @@ pub fn parse_undo_value(buf: &[u8]) -> Result<UndoRecord> {
         off += 36;
         let script_hash = ScriptHash(get_hash(body, off)?);
         off += 32;
+        let txnum = get_u40(body, off)?;
+        off += 5;
         created.push(UndoCreated {
             outpoint,
             script_hash,
+            txnum,
         });
     }
 
@@ -467,7 +477,7 @@ mod tests {
                 utxo: UtxoValue {
                     value_sat: 1234,
                     script_hash: ScriptHash(Hash32::from_hex(&"33".repeat(32)).unwrap()),
-                    creation_height: 7,
+                    creation_txnum: 7,
                 },
             }],
             created: vec![UndoCreated {
@@ -476,6 +486,7 @@ mod tests {
                     vout: 0,
                 },
                 script_hash: ScriptHash(Hash32::from_hex(&"55".repeat(32)).unwrap()),
+                txnum: 9,
             }],
             history: vec![ScriptHash(Hash32::from_hex(&"66".repeat(32)).unwrap())],
             txids: vec![Hash32::from_hex(&"77".repeat(32)).unwrap()],
@@ -524,7 +535,7 @@ mod tests {
                 utxo: UtxoValue {
                     value_sat: 1_000 + i as u64,
                     script_hash: ScriptHash(Hash32([0x11; 32])),
-                    creation_height: i,
+                    creation_txnum: i as u64,
                 },
             });
         }
@@ -594,14 +605,30 @@ mod tests {
     fn schema_v3_widths_are_stable() {
         assert_eq!(SCHEMA_VERSION, 3);
         assert_eq!(OCCURRENCE_KEY_LEN, 10);
-        assert_eq!(UTXO_VALUE_LEN, 44);
-        assert_eq!(SCRIPT_UTXO_VALUE_LEN, 12);
-        assert_eq!(UNDO_SPENT_LEN, 80);
+        assert_eq!(UTXO_VALUE_LEN, 45);
+        assert_eq!(SCRIPT_UTXO_VALUE_LEN, 8);
+        assert_eq!(UNDO_SPENT_LEN, 81);
+        assert_eq!(UNDO_CREATED_LEN, 73);
         let txid = Hash32::from_hex(&"ab".repeat(32)).unwrap();
         let key = occurrence_key(txid, 7).unwrap();
         assert_eq!(key.len(), 10);
         assert_eq!(&key[..5], &txid.as_bytes()[..5]);
         assert_eq!(parse_occurrence_key(&key).unwrap(), ([0xab; 5], 7));
+        let script = ScriptHash(txid);
+        let skey = script_utxo_key(script, 7, 3);
+        assert_eq!(skey.len(), 41);
+        assert_eq!(parse_script_utxo_key(&skey).unwrap(), (script, 7, 3));
+        // Above 32 bits: the 40-bit txnum must round-trip through 5 bytes.
+        let big = (1u64 << 39) - 2;
+        let skey = script_utxo_key(script, big, 1);
+        assert_eq!(parse_script_utxo_key(&skey).unwrap(), (script, big, 1));
+        let uv = UtxoValue {
+            value_sat: 1,
+            script_hash: script,
+            creation_txnum: big,
+        };
+        let enc = utxo_value(&uv);
+        assert_eq!(parse_utxo_value(&enc).unwrap().creation_txnum, big);
     }
 
     #[test]

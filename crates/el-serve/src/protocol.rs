@@ -660,9 +660,9 @@ pub(crate) fn history_value(
 }
 
 pub(crate) fn balance_value(shared: &Shared, script: ScriptHash) -> RpcResult<Value> {
-    let utxos = shared
+    let confirmed = shared
         .store
-        .utxos_for_script(script)
+        .balance_for_script(script)
         .map_err(|e| RpcError::server(e.to_string()))?;
     let mem = shared
         .mempool
@@ -670,7 +670,6 @@ pub(crate) fn balance_value(shared: &Shared, script: ScriptHash) -> RpcResult<Va
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     // Confirmed balance ignores mempool events; the unconfirmed field carries
     // the mempool delta (which already subtracts spent confirmed UTXOs).
-    let confirmed: u64 = utxos.iter().map(|(_, v, _)| *v).sum();
     Ok(json!({
         "confirmed": confirmed,
         "unconfirmed": mem.balance_delta(script),
@@ -680,41 +679,30 @@ pub(crate) fn balance_value(shared: &Shared, script: ScriptHash) -> RpcResult<Va
 pub(crate) fn listunspent_value(shared: &Shared, script: ScriptHash) -> RpcResult<Value> {
     let utxos = shared
         .store
-        .utxos_for_script(script)
+        .script_utxos(script)
         .map_err(|e| RpcError::server(e.to_string()))?;
     let mem = shared
         .mempool
         .read()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     // Electrum expects confirmed UTXOs in blockchain order: height, then the
-    // transaction's position in its block (AUD-146; it used to be txid
-    // order), then vout. The store is keyed by (script, outpoint), so the
-    // position is looked up only where it matters: heights holding several
-    // UTXOs of this script.
-    let mut per_height: HashMap<u32, usize> = HashMap::new();
-    for (op, _, height) in &utxos {
-        if !mem.is_spent(op) {
-            *per_height.entry(*height).or_default() += 1;
-        }
-    }
+    // transaction's position in its block (AUD-146), then vout. The script
+    // index stores (script, txnum, vout), so the height and position come from
+    // blkinfo without a spend index lookup.
     let mut rows: Vec<(u32, u32, String, u32, u64)> = Vec::with_capacity(utxos.len());
-    for (op, value, height) in utxos {
+    for (txnum, vout, value) in utxos {
+        let txid = shared
+            .store
+            .txid_at(txnum)
+            .map_err(|e| RpcError::server(e.to_string()))?;
+        let op = Outpoint { txid, vout };
         if mem.is_spent(&op) {
             continue;
         }
-        let block_pos = if per_height.get(&height).copied().unwrap_or(0) > 1 {
-            shared
-                .store
-                .occurrences(op.txid)
-                .map_err(|e| RpcError::server(e.to_string()))?
-                .into_iter()
-                .find(|(h, _)| *h == height)
-                .map(|(_, pos)| pos)
-                .unwrap_or(u32::MAX)
-        } else {
-            0
-        };
-        rows.push((height, block_pos, op.txid.to_hex(), op.vout, value));
+        let (height, block_pos) = shared.store.locate_txnum(txnum).ok_or_else(|| {
+            RpcError::server(format!("utxo txnum {txnum} is outside the block index"))
+        })?;
+        rows.push((height, block_pos, txid.to_hex(), vout, value));
     }
     rows.sort_by(|a, b| (a.0, a.1, &a.2, a.3).cmp(&(b.0, b.1, &b.2, b.3)));
     let mut arr: Vec<Value> = rows

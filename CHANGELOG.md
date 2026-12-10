@@ -21,8 +21,22 @@
 
 - **Schema v3 (no migration).** `tx_occurrences` keys keep only a 5-byte
   txid prefix (10-byte rows; every candidate is still verified against
-  `txids.dat`), and the `utxo`/`utxo_by_script` values drop the unused
-  `coinbase` flag (44/12 bytes). `history` keeps the schema v2 6-byte format:
+  `txids.dat`); `utxo_by_script` is keyed by `script + creation_txnum + vout`
+  (41-byte key, 8-byte value) with the height derived from `blkinfo`, and the
+  `utxo` value carries the creation txnum instead of the height (45 bytes).
+  The unused `coinbase` flag is gone. A coinbase that duplicates an earlier
+  txid (BIP30) deletes the old script row and records it in undo before the
+  new one is created; the guard is covered by a same-block and a
+  separate-commit reorg test.
+- The index now records a `meta.layout` marker. A v3 index built before this
+  commit (44/12-byte UTXO values, 68-byte script keys, 13-byte occurrences)
+  is refused with a reindex message instead of opening with silent empty
+  balances. Delete it and index from zero; there is no migration.
+- Documentation: the 102-135 GB figure attributed to Fulcrum is from its
+  README (Aug 2023); a 2026 report puts it at ~190 GB and it requires
+  `txindex=1`. e-lite's current measured/estimated footprint is in
+  `docs/benchmarks/schema-v3.md`; do not quote the old Fulcrum number as a
+  current e-lite target. `history` keeps the schema v2 6-byte format:
   measured on the testnet4 index, 5-byte entries grow the Zstd SST by 4.47 %,
   so the encoding is deliberately unchanged. The writer, doctor and snapshot
   manifest refuse v1 and v2.

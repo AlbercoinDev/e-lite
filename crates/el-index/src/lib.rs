@@ -514,6 +514,7 @@ fn apply_inner(
         let tx_pos = pos as u32;
         let coinbase = pos == 0 && tx.is_coinbase();
         let genesis_coinbase = height == 0 && coinbase;
+        let txnum = txnum_base + tx_pos as u64;
 
         // inputs
         for input in &tx.input {
@@ -538,7 +539,7 @@ fn apply_inner(
                 false
             };
             overlay.remove(&op);
-            store.delete_utxo(batch, &op, utxo.script_hash)?;
+            store.delete_utxo(batch, &op, utxo.script_hash, utxo.creation_txnum)?;
             let e = effects.entry(utxo.script_hash).or_default();
             e.spent_sat = e.spent_sat.saturating_add(utxo.value_sat);
             if store_undo {
@@ -573,10 +574,27 @@ fn apply_inner(
                 txid,
                 vout: vout as u32,
             };
+            // BIP30: two coinbases can share a txid, script and vout. The
+            // earlier output is still unspent in the two historical cases, so
+            // overwriting it would leave two script rows for one outpoint.
+            // Delete the old row before creating the new one; the old value
+            // goes to undo so a reorg restores it (created rows are deleted
+            // first, then spent rows are restored).
+            if coinbase {
+                if let Some(old) = overlay.get(store, &op)? {
+                    store.delete_utxo(batch, &op, old.script_hash, old.creation_txnum)?;
+                    if store_undo {
+                        undo.spent.push(UndoSpent {
+                            outpoint: op,
+                            utxo: old,
+                        });
+                    }
+                }
+            }
             let value = UtxoValue {
                 value_sat,
                 script_hash,
-                creation_height: height,
+                creation_txnum: txnum,
             };
             store.put_utxo(batch, &op, &value)?;
             overlay.insert(op, value);
@@ -585,13 +603,13 @@ fn apply_inner(
                 undo.created.push(UndoCreated {
                     outpoint: op,
                     script_hash,
+                    txnum,
                 });
             }
         }
 
         drained.extend(effects.drain());
         drained.sort_by_key(|e| e.0);
-        let txnum = txnum_base + tx_pos as u64;
         for (script_hash, effect) in &drained {
             touched_scripts.insert(*script_hash);
             let flags = if effect.spent_sat != 0 {
@@ -664,7 +682,7 @@ pub fn revert_block(store: &Store, height: u32, batch: &mut WriteBatch) -> Resul
     let txnum_base = rec.txnum_base;
 
     for c in &undo.created {
-        store.delete_utxo(batch, &c.outpoint, c.script_hash)?;
+        store.delete_utxo(batch, &c.outpoint, c.script_hash, c.txnum)?;
     }
     for s in &undo.spent {
         store.put_utxo(batch, &s.outpoint, &s.utxo)?;
@@ -1050,7 +1068,7 @@ mod tests {
                     utxo: UtxoValue {
                         value_sat: i as u64,
                         script_hash: ScriptHash(Hash32([0x44; 32])),
-                        creation_height: h,
+                        creation_txnum: h as u64,
                     },
                 });
             }
@@ -1246,6 +1264,133 @@ mod tests {
                 s.family_digests().unwrap()
             }
         );
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn duplicate_coinbase_replaces_the_utxo_row_and_survives_reorg() {
+        use bitcoin::absolute::LockTime;
+        use bitcoin::hashes::Hash;
+        use bitcoin::transaction::Version;
+        use bitcoin::{
+            Amount, OutPoint as BOutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Witness,
+        };
+
+        failpoints::set(failpoints::NONE);
+        let dir = tmp("bip30");
+        let store = Store::open(&dir).unwrap();
+        let script = ScriptBuf::from_bytes(vec![0x51]);
+        let coinbase = |tag: u8| Transaction {
+            version: Version::TWO,
+            lock_time: LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: BOutPoint::null(),
+                script_sig: ScriptBuf::from_bytes(vec![tag]),
+                sequence: Sequence::MAX,
+                witness: Witness::new(),
+            }],
+            output: vec![TxOut {
+                value: Amount::from_sat(5_000_000_000),
+                script_pubkey: script.clone(),
+            }],
+        };
+        let b0 = super::synth::seal(bitcoin::BlockHash::all_zeros(), 0, 0, vec![coinbase(0)]);
+        let b1 = super::synth::seal(b0.block_hash(), 1, 0, vec![coinbase(1)]);
+        // BIP30: the same coinbase transaction (same txid) as block 1.
+        let b2 = super::synth::seal(b1.block_hash(), 2, 0, vec![coinbase(1)]);
+
+        // Blocks 0 and 1 are committed first, so block 2 finds the old UTXO
+        // through `store.get_utxo`, not through the same-group overlay.
+        let mut overlay = GroupOverlay::new();
+        let mut batch = WriteBatch::default();
+        let out0 = apply_block(&store, 0, &b0, None, &mut overlay, &mut batch, true).unwrap();
+        store.commit(batch, &out0.tip, &out0.txids).unwrap();
+        let mut overlay = GroupOverlay::new();
+        let mut batch = WriteBatch::default();
+        let out1 = apply_block(
+            &store,
+            1,
+            &b1,
+            Some(out0.tip),
+            &mut overlay,
+            &mut batch,
+            true,
+        )
+        .unwrap();
+        store.commit(batch, &out1.tip, &out1.txids).unwrap();
+        let mut overlay = GroupOverlay::new();
+        let mut batch = WriteBatch::default();
+        let out2 = apply_block(
+            &store,
+            2,
+            &b2,
+            Some(out1.tip),
+            &mut overlay,
+            &mut batch,
+            true,
+        )
+        .unwrap();
+        store.commit(batch, &out2.tip, &out2.txids).unwrap();
+
+        let sh = ScriptHash::from_script(script.as_bytes());
+        let rows = store.script_utxos(sh).unwrap();
+        assert_eq!(rows.len(), 1, "one row per outpoint, not one per coinbase");
+        assert_eq!(rows[0].2, 5_000_000_000);
+        assert_eq!(store.locate_txnum(rows[0].0).unwrap().0, 2);
+        assert_eq!(store.balance_for_script(sh).unwrap(), 5_000_000_000);
+
+        // Reorg the duplicate block: the old coinbase row must come back.
+        let mut rb = WriteBatch::default();
+        let prev = revert_block(&store, 2, &mut rb).unwrap();
+        store.commit_tip_only(rb, &prev).unwrap();
+        let rows = store.script_utxos(sh).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(store.locate_txnum(rows[0].0).unwrap().0, 1);
+        assert_eq!(store.balance_for_script(sh).unwrap(), 5_000_000_000);
+
+        // Reapply it: the guard must run again.
+        let mut overlay = GroupOverlay::new();
+        let mut batch = WriteBatch::default();
+        let out = apply_block(&store, 2, &b2, Some(prev), &mut overlay, &mut batch, true).unwrap();
+        store.commit(batch, &out.tip, &out.txids).unwrap();
+        let rows = store.script_utxos(sh).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(store.locate_txnum(rows[0].0).unwrap().0, 2);
+        assert_eq!(store.balance_for_script(sh).unwrap(), 5_000_000_000);
+
+        // Rewind across both blocks: the script must end empty, not with a
+        // ghost row from either coinbase.
+        rewind_to(&store, 0).unwrap();
+        assert!(store.script_utxos(sh).unwrap().is_empty());
+        assert_eq!(store.balance_for_script(sh).unwrap(), 0);
+
+        // Same-group path: block 2 sees the old UTXO in the overlay.
+        let dir2 = tmp("bip30-group");
+        let store2 = Store::open(&dir2).unwrap();
+        let mut overlay = GroupOverlay::new();
+        let mut batch = WriteBatch::default();
+        let mut tip = None;
+        let mut all_txids = Vec::new();
+        for (height, block) in [&b0, &b1, &b2].iter().enumerate() {
+            let out = apply_block(
+                &store2,
+                height as u32,
+                block,
+                tip,
+                &mut overlay,
+                &mut batch,
+                true,
+            )
+            .unwrap();
+            all_txids.extend_from_slice(&out.txids);
+            tip = Some(out.tip);
+        }
+        store2.commit(batch, &tip.unwrap(), &all_txids).unwrap();
+        let rows = store2.script_utxos(sh).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(store2.locate_txnum(rows[0].0).unwrap().0, 2);
+        assert_eq!(store2.balance_for_script(sh).unwrap(), 5_000_000_000);
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&dir2);
     }

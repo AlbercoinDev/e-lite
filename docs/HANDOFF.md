@@ -4,8 +4,9 @@
 **Release:** https://github.com/AlbercoinDev/e-lite/releases/tag/v0.1.1-alpha.1.0
 
 **Branch `perf/size-compaction` (unreleased):** settling compaction
-(`e-lite compact`) and schema v3: 5-byte `tx_occurrences` prefix, no `coinbase`
-flag in the UTXO values, `history` unchanged. No migration.
+(`e-lite compact`) and schema v3: 5-byte `tx_occurrences` prefix,
+`utxo_by_script` keyed by `script + creation_txnum + vout`, no `coinbase`
+flag, `history` unchanged, BIP30 duplicate-coinbase guard. No migration.
 
 This is the short “where we are”. The invariants live in
 [`AGENTS.md`](../AGENTS.md); the
@@ -28,7 +29,8 @@ an actionable message; the index is built from zero.
   [`adr/ADR-021-HISTORY-LISTS.md`](adr/ADR-021-HISTORY-LISTS.md).
 - `tx_occurrences` is `txid[0..8] + txnum` (13 B), verified against
   `txids.dat` (BIP30 included). Heights come from an in-memory `blkinfo`.
-- `utxo` and `utxo_by_script` are unchanged; zstd bottommost is still open.
+- `utxo` and `utxo_by_script` are unchanged in v2; v3 keys `utxo_by_script` by
+  creation txnum and drops the coinbase flag (see the branch note above).
 - Basic gates run on this host: `cargo fmt --check`, `clippy -D warnings`,
   `cargo test --workspace`, `check-docs.sh`, and the `regtest`, `launch_core`
   and `snapshot` e2e suites, including `regtest` with the release binary.

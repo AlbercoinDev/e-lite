@@ -100,7 +100,7 @@ pub struct Outpoint {
 pub struct UtxoValue {
     pub value_sat: u64,
     pub script_hash: ScriptHash,
-    pub creation_height: u32,
+    pub creation_txnum: u64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -289,6 +289,7 @@ pub struct UndoSpent {
 pub struct UndoCreated {
     pub outpoint: Outpoint,
     pub script_hash: ScriptHash,
+    pub txnum: u64,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Default)]

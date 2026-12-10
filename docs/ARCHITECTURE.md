@@ -161,6 +161,10 @@ provider details are in [`PRIVACY.md`](PRIVACY.md).
   (full 32-byte key) holding an append-only list of 6-byte `txnum`+flags
   entries, written with a merge operator; heights are resolved from an
   in-memory `txnum_base` per block loaded from `blocks` (ADR-021).
+  `utxo_by_script` is keyed by `script + creation_txnum + vout`; `listunspent`
+  resolves txid and height through `txids.dat` and `blkinfo`. A coinbase that
+  repeats an earlier txid (BIP30) deletes the old script row and records it in
+  undo before creating the new one (ADR-014).
 - Flat `txids.dat` in chain order; commits append/fsync it before atomically
   advancing `committed_tip`.
 - Undo records are retained for the reorg window. Catch-up builds undo for

@@ -1,5 +1,11 @@
 # Schema v2 vs v1 on testnet4 (2026-12-09)
 
+> **Correction (2026-12-10):** the published v2 index was measured **without a
+> final settling compaction**; it still contained ~453 MB of obsolete level-5
+> files. A settled LZ4 pass is 2,433.45 MB SST instead of 2,886.39 MB, and the
+> settled+Zstd pass is 2,107.77 MB. The v1→v2 comparison below is therefore not
+> homogeneous. See [schema-v3.md](schema-v3.md).
+
 First from-zero acceptance run of `0.1.1-alpha.1.0` (schema v2) against the
 last schema v1 release (`0.1.0-alpha.29.26.4`), on the same chain tip.
 

@@ -581,7 +581,7 @@ mod tests {
                 &UtxoValue {
                     value_sat: 1000,
                     script_hash: script_a,
-                    creation_height: 1,
+                    creation_txnum: 1,
                 },
             )
             .unwrap();
@@ -641,7 +641,7 @@ mod tests {
         let value = UtxoValue {
             value_sat: 1000,
             script_hash: script,
-            creation_height: 1,
+            creation_txnum: 1,
         };
         let tip = |h: u32| IndexedTip {
             height: h,
@@ -665,7 +665,9 @@ mod tests {
         // Remove the UTXO from the index without moving the tip: the cached
         // prevout still resolves, so the index was not read again.
         let mut batch = Store::batch();
-        store.delete_utxo(&mut batch, &confirmed, script).unwrap();
+        store
+            .delete_utxo(&mut batch, &confirmed, script, 1)
+            .unwrap();
         store.commit_tip_only(batch, &tip(1)).unwrap();
         m.rebuild(&store);
         assert_eq!(m.balance_delta(script), -1000);

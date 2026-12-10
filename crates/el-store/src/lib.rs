@@ -138,6 +138,11 @@ pub const CF_NAMES: [&str; 7] = [
     "undo",
 ];
 
+/// Layout marker inside `meta`. It catches an index built with a different
+/// width under the same SCHEMA_VERSION (the v3 branch changed the UTXO and
+/// occurrence layouts before release).
+const LAYOUT: &[u8] = b"v3-utxo45-occ10";
+
 /// Largest data file. Bigger files mean fewer runs and less compaction
 /// overhead during a bulk ingest; 256 MiB keeps the level fan-out small
 /// without delaying the first compaction for too long.
@@ -195,15 +200,18 @@ fn history_concat(
 #[derive(Debug, Default)]
 struct BlkInfo {
     bases: Vec<u64>,
+    counts: Vec<u32>,
 }
 
 impl BlkInfo {
-    fn push(&mut self, base: u64) {
+    fn push(&mut self, base: u64, count: u32) {
         self.bases.push(base);
+        self.counts.push(count);
     }
 
     fn truncate(&mut self, heights: usize) {
         self.bases.truncate(heights);
+        self.counts.truncate(heights);
     }
 
     fn locate(&self, txnum: u64) -> Option<(u32, u32)> {
@@ -216,7 +224,7 @@ impl BlkInfo {
         }
         let height = (idx - 1) as u32;
         let pos = txnum.checked_sub(self.bases[idx - 1])?;
-        if pos > u32::MAX as u64 {
+        if pos >= self.counts[idx - 1] as u64 || pos > u32::MAX as u64 {
             return None;
         }
         Some((height, pos as u32))
@@ -510,7 +518,9 @@ fn load_blkinfo(db: &DB) -> Result<BlkInfo> {
         }
         let mut base = [0u8; 8];
         base.copy_from_slice(&v[116..124]);
-        info.push(u64::from_be_bytes(base));
+        let mut count = [0u8; 4];
+        count.copy_from_slice(&v[112..116]);
+        info.push(u64::from_be_bytes(base), u32::from_be_bytes(count));
     }
     Ok(info)
 }
@@ -539,9 +549,9 @@ fn require_schema(format: Option<u32>, path: &Path) -> Result<()> {
     }
     Err(StoreError(format!(
         "database schema v{format} but this build requires v{SCHEMA_VERSION}: there is no \
-         migration, and v3 shortens tx_occurrences and drops the unused coinbase flag. \
-         This build will not open or modify that index; stop e-lite, move or delete {} \
-         and index again",
+         migration, and v3 shortens tx_occurrences, keys utxo_by_script by creation \
+         txnum and drops the unused coinbase flag. This build will not open or modify \
+         that index; stop e-lite, move or delete {} and index again",
         path.display()
     )))
 }
@@ -844,7 +854,8 @@ impl Store {
             None => None,
         };
         require_schema(format, &self.path)?;
-        if let Some(tip) = self.committed_tip()? {
+        let tip = self.committed_tip()?;
+        if let Some(tip) = &tip {
             if tip.schema_version != SCHEMA_VERSION {
                 return err(format!(
                     "committed tip schema v{} but this build requires v{SCHEMA_VERSION}: there is no \
@@ -853,6 +864,30 @@ impl Store {
                     tip.schema_version,
                     self.path.display()
                 ));
+            }
+        }
+        let has_data = format.is_some() || tip.is_some();
+        let layout = self.get_meta("layout")?;
+        match layout.as_deref() {
+            Some(value) if value == LAYOUT => {}
+            Some(value) => {
+                return err(format!(
+                    "index layout {} but this build requires {}; delete {} and reindex",
+                    String::from_utf8_lossy(value),
+                    String::from_utf8_lossy(LAYOUT),
+                    self.path.display()
+                ));
+            }
+            None if has_data => {
+                return err(format!(
+                    "index layout is missing (built before the v3 UTXO layout); delete {} and reindex",
+                    self.path.display()
+                ));
+            }
+            None => {
+                // Brand-new database: record the layout before the first commit.
+                let cf = self.cf("meta")?;
+                self.db.put_cf(cf, b"layout", LAYOUT)?;
             }
         }
         Ok(())
@@ -880,7 +915,7 @@ impl Store {
             let Ok(Some(rec)) = self.get_block(height) else {
                 break;
             };
-            info.push(rec.txnum_base);
+            info.push(rec.txnum_base, rec.tx_count);
         }
     }
 
@@ -908,6 +943,7 @@ impl Store {
     pub fn init_identity(&self, identity: &NetworkIdentity) -> Result<()> {
         let mut batch = WriteBatch::default();
         self.put_meta(&mut batch, "format", &SCHEMA_VERSION.to_be_bytes())?;
+        self.put_meta(&mut batch, "layout", LAYOUT)?;
         self.put_meta(&mut batch, "network", identity.chain.name().as_bytes())?;
         self.put_meta(&mut batch, "genesis", identity.genesis.as_bytes())?;
         if let Some(challenge) = identity.signet_challenge {
@@ -1002,9 +1038,17 @@ impl Store {
         let mut out = Vec::new();
         for item in self.prefix_iter("tx_occurrences", prefix)? {
             let (k, _) = item?;
-            if k.len() != codec::OCCURRENCE_KEY_LEN || &k[..codec::OCCURRENCE_PREFIX_LEN] != prefix
+            if k.len() < codec::OCCURRENCE_PREFIX_LEN
+                || &k[..codec::OCCURRENCE_PREFIX_LEN] != prefix
             {
                 break;
+            }
+            if k.len() != codec::OCCURRENCE_KEY_LEN {
+                return err(format!(
+                    "tx_occurrences key is {} bytes, expected {}; delete the index and reindex",
+                    k.len(),
+                    codec::OCCURRENCE_KEY_LEN
+                ));
             }
             let (_, txnum) = codec::parse_occurrence_key(&k)?;
             if self.txid_at(txnum)? != txid {
@@ -1171,7 +1215,7 @@ impl Store {
         let cf = self.cf("utxo_by_script")?;
         batch.put_cf(
             &cf,
-            codec::script_utxo_key(value.script_hash, op),
+            codec::script_utxo_key(value.script_hash, value.creation_txnum, op.vout),
             codec::script_utxo_value(value),
         );
         Ok(())
@@ -1182,11 +1226,12 @@ impl Store {
         batch: &mut WriteBatch,
         op: &Outpoint,
         script: ScriptHash,
+        creation_txnum: u64,
     ) -> Result<()> {
         let cf = self.cf("utxo")?;
         batch.delete_cf(&cf, codec::utxo_key(op));
         let cf = self.cf("utxo_by_script")?;
-        batch.delete_cf(&cf, codec::script_utxo_key(script, op));
+        batch.delete_cf(&cf, codec::script_utxo_key(script, creation_txnum, op.vout));
         Ok(())
     }
 
@@ -1227,17 +1272,43 @@ impl Store {
         Ok(out)
     }
 
-    pub fn utxos_for_script(&self, script: ScriptHash) -> Result<Vec<(Outpoint, u64, u32)>> {
+    /// Confirmed UTXOs of one script, in chain order. The key carries the
+    /// creation txnum, so no txid read is needed here; callers that serve
+    /// outpoints resolve it with `txid_at`.
+    pub fn script_utxos(&self, script: ScriptHash) -> Result<Vec<(u64, u32, u64)>> {
         let prefix = script.0.as_bytes();
         let mut out = Vec::new();
         for item in self.prefix_iter("utxo_by_script", prefix)? {
             let (k, v) = item?;
-            if k.len() != 68 || &k[..32] != prefix {
+            if k.len() < 32 || &k[..32] != prefix {
                 break;
             }
-            let (_, op) = codec::parse_script_utxo_key(&k)?;
-            let (value, height) = codec::parse_script_utxo_value(&v)?;
-            out.push((op, value, height));
+            if k.len() != 41 {
+                return err(format!(
+                    "utxo_by_script key is {} bytes, expected 41; delete the index and reindex",
+                    k.len()
+                ));
+            }
+            let (_, txnum, vout) = codec::parse_script_utxo_key(&k)?;
+            out.push((txnum, vout, codec::parse_script_utxo_value(&v)?));
+        }
+        Ok(out)
+    }
+
+    /// Sum of the confirmed UTXOs of one script. Values only: `balance` must
+    /// not pay a txid read per output.
+    pub fn balance_for_script(&self, script: ScriptHash) -> Result<u64> {
+        Ok(self.script_utxos(script)?.iter().map(|(_, _, v)| *v).sum())
+    }
+
+    pub fn utxos_for_script(&self, script: ScriptHash) -> Result<Vec<(Outpoint, u64, u32)>> {
+        let mut out = Vec::new();
+        for (txnum, vout, value) in self.script_utxos(script)? {
+            let txid = self.txid_at(txnum)?;
+            let (height, _) = self.locate_txnum(txnum).ok_or_else(|| {
+                StoreError(format!("utxo txnum {txnum} is outside the block index"))
+            })?;
+            out.push((Outpoint { txid, vout }, value, height));
         }
         Ok(out)
     }
@@ -1871,7 +1942,7 @@ mod tests {
         let val = UtxoValue {
             value_sat: 777,
             script_hash: script,
-            creation_height: 0,
+            creation_txnum: 0,
         };
         {
             let s = Store::open(&dir).unwrap();
@@ -1915,7 +1986,7 @@ mod tests {
         let val = UtxoValue {
             value_sat: 12_345,
             script_hash: ScriptHash::from_script(b"\x52"),
-            creation_height: 9,
+            creation_txnum: 9,
         };
         let mut b = Store::batch();
         s.put_utxo(&mut b, &op, &val).unwrap();
@@ -2081,7 +2152,7 @@ mod tests {
         let val = UtxoValue {
             value_sat: 5000,
             script_hash: script,
-            creation_height: 3,
+            creation_txnum: 0,
         };
         let mut b = Store::batch();
         put_block_at(&s, &mut b, 0, 0, 1);
@@ -2092,7 +2163,17 @@ mod tests {
             &codec::history_entry(0, codec::HISTORY_FLAG_SPENT).unwrap(),
         )
         .unwrap();
-        s.write_batch(b, true).unwrap();
+        s.commit(
+            b,
+            &IndexedTip {
+                height: 0,
+                block_hash: Hash32([0u8; 32]),
+                schema_version: SCHEMA_VERSION,
+                txnum: 1,
+            },
+            &[op.txid],
+        )
+        .unwrap();
         s.sync_blkinfo(0);
         assert_eq!(s.get_utxo(&op).unwrap().unwrap(), val);
         let utxos = s.utxos_for_script(script).unwrap();
@@ -2292,6 +2373,30 @@ mod tests {
             assert_eq!(reader.count_for(small).unwrap().rows, 1);
             assert_eq!(reader.top_scripts(1).unwrap().top[0].1.rows, 50);
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn layout_marker_rejects_a_foreign_layout() {
+        let _guard = serial();
+        let dir = tmp("layout");
+        let tip = IndexedTip {
+            height: 0,
+            block_hash: Hash32([0u8; 32]),
+            schema_version: SCHEMA_VERSION,
+            txnum: 0,
+        };
+        {
+            let s = Store::open(&dir).unwrap();
+            let mut b = Store::batch();
+            s.put_meta(&mut b, "layout", b"old-layout").unwrap();
+            s.commit_tip_only(b, &tip).unwrap();
+        }
+        let err = match Store::open(&dir) {
+            Ok(_) => panic!("a foreign layout must not open"),
+            Err(e) => e.to_string(),
+        };
+        assert!(err.contains("index layout"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
