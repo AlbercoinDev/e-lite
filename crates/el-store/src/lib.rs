@@ -2399,4 +2399,29 @@ mod tests {
         assert!(err.contains("index layout"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn layout_marker_rejects_a_missing_layout() {
+        let _guard = serial();
+        let dir = tmp("layout-missing");
+        let tip = IndexedTip {
+            height: 0,
+            block_hash: Hash32([0u8; 32]),
+            schema_version: SCHEMA_VERSION,
+            txnum: 0,
+        };
+        {
+            let s = Store::open(&dir).unwrap();
+            let b = Store::batch();
+            s.commit_tip_only(b, &tip).unwrap();
+            let cf = s.cf("meta").unwrap();
+            s.db.delete_cf(cf, b"layout").unwrap();
+        }
+        let err = match Store::open(&dir) {
+            Ok(_) => panic!("a missing layout must not open"),
+            Err(e) => e.to_string(),
+        };
+        assert!(err.contains("layout is missing"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

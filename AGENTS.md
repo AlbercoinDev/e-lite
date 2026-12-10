@@ -103,7 +103,9 @@ Each rule names where the detail is. Read it before touching that area.
   + vout` (height derived from `blkinfo`), drops the unused `coinbase` flag
   and adds the BIP30 duplicate-coinbase guard: when a coinbase repeats a txid,
   the old script row is deleted and recorded in undo before the new one is
-  created. The guard is tested with the two historical duplicate cases.
+  created. The guard is covered by a synthetic duplicate-coinbase test (same
+  group, separate commits and reorg); the two historical BIP30 pairs are the
+  known mainnet cases.
 - `history` is one row per script, keyed by the **full 32-byte script hash**.
   Values are append-only lists of 6-byte entries (40-bit `txnum` + one flags
   byte). Append with the RocksDB merge operator; never read-modify-write on

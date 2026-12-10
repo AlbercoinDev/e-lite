@@ -10,7 +10,7 @@ estimates. It does not claim a mainnet IBD time or size.
 |---|---|---|
 | `history` | one row per script; 6-byte `txnum`+flags entries | **unchanged** |
 | `tx_occurrences` | `txid[0..8] + txnum` (13 B) | `txid[0..5] + txnum` (10 B) |
-| `utxo` | `txid+vout -> value+script+height` (45 B value) | `txid+vout -> value+script+creation_txnum` (45 B value) |
+| `utxo` | `txid+vout -> value(8)+script(32)+height(4)+coinbase(1)` = 45 B | `txid+vout -> value(8)+script(32)+creation_txnum(5)` = 45 B |
 | `utxo_by_script` | `script+txid+vout -> value+height` (68+12 B) | `script+creation_txnum+vout -> value` (41+8 B) |
 | `coinbase` | stored in the UTXO values | removed (no reader used it) |
 

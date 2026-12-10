@@ -515,6 +515,9 @@ fn apply_inner(
         let coinbase = pos == 0 && tx.is_coinbase();
         let genesis_coinbase = height == 0 && coinbase;
         let txnum = txnum_base + tx_pos as u64;
+        if txnum > el_model::codec::HISTORY_TXNUM_MAX {
+            return err(format!("txnum {txnum} does not fit in 40 bits"));
+        }
 
         // inputs
         for input in &tx.input {

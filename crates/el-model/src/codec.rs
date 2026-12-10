@@ -477,7 +477,7 @@ mod tests {
                 utxo: UtxoValue {
                     value_sat: 1234,
                     script_hash: ScriptHash(Hash32::from_hex(&"33".repeat(32)).unwrap()),
-                    creation_txnum: 7,
+                    creation_txnum: (1u64 << 39) - 2,
                 },
             }],
             created: vec![UndoCreated {
@@ -486,7 +486,7 @@ mod tests {
                     vout: 0,
                 },
                 script_hash: ScriptHash(Hash32::from_hex(&"55".repeat(32)).unwrap()),
-                txnum: 9,
+                txnum: (1u64 << 39) - 3,
             }],
             history: vec![ScriptHash(Hash32::from_hex(&"66".repeat(32)).unwrap())],
             txids: vec![Hash32::from_hex(&"77".repeat(32)).unwrap()],

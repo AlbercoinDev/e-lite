@@ -75,8 +75,9 @@ A new index is built from zero.
 
 - Fulcrum `src/Storage.h` documents `scripthash_history` as
   `scripthash_raw_bytes (32 bytes) -> ordered 6-byte txNums`; `src/Storage.cpp`
-  appends with `batch.Merge()` and a `ConcatOperator`. Public reports put its
-  index at 102–135 GB on mainnet.
+  appends with `batch.Merge()` and a `ConcatOperator`. Its README reported
+  133 GB in Aug 2023; a 2026 report at ~961k puts it at ~190 GB. e-lite's own
+  measurements are in [`benchmarks/schema-v3.md`](../benchmarks/schema-v3.md).
 - rust-rocksdb 0.24 exposes `set_merge_operator_associative`
   (`src/db_options.rs`), the associative concatenation case.
 - Unit tests: `el-store` merge order/reopen/compaction, digest independent of
