@@ -15,6 +15,7 @@ index.
 | [Schema v2 on testnet4](schema-v2-testnet4.md) | 2026-12-09 | From-zero v1 vs v2 index at the same testnet4 tip: per-family SST and disk, processor/UTXO split. |
 | [Schema v3](schema-v3.md) | 2026-12-10 | Settled v2 measurements, v3 layout and the measured encoding deltas; from-zero mainnet pending. |
 | [Cold load with a pruned Core](cold-load-pruned-core.md) | 2026-12-09 | Cold Sparrow load with `prune_mib = 1` on testnet4: defaults vs history prefetch, JSON-RPC batches, Tor streams and block-only mode. |
+| [Mainnet IBD I/O](mainnet-ibd-io.md) | 2026-12-10 | Live from-zero mainnet bulk catch-up on the SATA N100: per-phase throughput, write amplification, flush stalls and the ranked list of app changes it implies. |
 
 Mainnet numbers live in the release notes and in `docs/TUNING.md` when they are
 measured on a real pruned node; they are not extrapolated from these files.

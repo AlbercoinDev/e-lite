@@ -231,6 +231,12 @@ on a reorg, subscription caps, `privacy.toml` per network, slowloris,
 per-network e2e); open findings with their plan are in `AUDIT.md`
 (AUD-130, 143, 166, 174, 176, 177, 179, 191, 198, 199).
 
+Bulk-ingest performance: [`benchmarks/mainnet-ibd-io.md`](benchmarks/mainnet-ibd-io.md)
+records the 2026-12 mainnet measurements and the ranked changes (AUD-208). The
+short version: the index is I/O-latency bound; serialising Core against e-lite
+buys 14 %, a compaction rate limiter, Zstd on mid levels and overlapping the
+bulk commit are the candidates with headroom.
+
 ## Commands
 
 ```bash
