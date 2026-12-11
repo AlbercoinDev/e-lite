@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- New opt-in `index.compaction_gate`: pauses automatic compaction while a
+  flush is queued or while Core is downloading, and resumes it when e-lite
+  drains alone. Flushes never wait (the ingest path keeps the device) and the
+  gate reopens by itself above L0 40 files or 4 GiB of pending compaction
+  bytes. Default `false`: without it nothing changes. See `AUD-208` and
+  `docs/benchmarks/mainnet-ibd-io.md`.
+
 - Bulk-ingest I/O controls, aimed at the bottleneck measured on a live mainnet
   run (`docs/benchmarks/mainnet-ibd-io.md`, AUD-208): `index.compaction_rate_mib`
   installs an auto-tuned flush/compaction rate limiter so a compaction burst

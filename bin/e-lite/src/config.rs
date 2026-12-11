@@ -274,6 +274,12 @@ pub struct IndexCfg {
     /// `bytes_per_sync` for SST and WAL files in MiB (0 = 1 MiB).
     #[serde(default)]
     pub bytes_per_sync_mib: u64,
+    /// Serialise the two heavy writers: pause automatic compaction while a
+    /// flush is queued or while Core is downloading, and let it run when the
+    /// index drains alone. Opt-in; safety valves open the gate when the
+    /// compaction debt grows.
+    #[serde(default)]
+    pub compaction_gate: bool,
     /// Log a progress milestone every N blocks. 0 disables block milestones.
     #[serde(default = "d_milestone_blocks")]
     pub milestone_blocks: u64,
@@ -307,6 +313,7 @@ impl Default for IndexCfg {
             compression: d_compression(),
             compaction_rate_mib: 0,
             bytes_per_sync_mib: 0,
+            compaction_gate: false,
             milestone_blocks: d_milestone_blocks(),
             milestone_seconds: d_milestone_seconds(),
             follow: true,

@@ -64,6 +64,10 @@ pub(crate) struct Indexer {
     /// Byte watermark confirmation: a pause/resume must persist before acting.
     pub(crate) high_since: Mutex<Option<Instant>>,
     pub(crate) low_since: Mutex<Option<Instant>>,
+    /// Compaction gate: true while automatic compaction is paused.
+    pub(crate) gate_closed: AtomicBool,
+    pub(crate) gate_close_since: Mutex<Option<Instant>>,
+    pub(crate) gate_open_since: Mutex<Option<Instant>>,
     /// 0 = indexing while Core downloads, 1 = Core paused/e-lite draining.
     pub(crate) phase: AtomicU64,
     pub(crate) phase_state: Mutex<Option<(Instant, u64)>>,
@@ -169,6 +173,9 @@ impl Indexer {
             bulk_full_pause: AtomicBool::new(false),
             high_since: Mutex::new(None),
             low_since: Mutex::new(None),
+            gate_closed: AtomicBool::new(false),
+            gate_close_since: Mutex::new(None),
+            gate_open_since: Mutex::new(None),
             phase: AtomicU64::new(0),
             phase_state: Mutex::new(None),
             last_rocksdb_log: Mutex::new(Instant::now()),
@@ -607,6 +614,10 @@ impl Indexer {
         self.lag_guard(&info, committed);
         let phase = u64::from(self.lag_paused.load(Ordering::Relaxed));
         self.update_phase(phase, committed);
+        // Phase 0 is overlap (Core downloading and e-lite indexing); phase 1 is
+        // e-lite draining alone. The gate gives the device to the flush and to
+        // Core in overlap and lets compaction run in the drain.
+        self.compaction_gate(&self.store, phase == 0);
         Ok(Preflight::Ready { info, tip })
     }
 

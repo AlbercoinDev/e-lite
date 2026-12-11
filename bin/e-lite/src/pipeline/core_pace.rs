@@ -218,6 +218,68 @@ impl Indexer {
         }
     }
 
+    /// Serialise the two heavy writers. RocksDB flushes and compactions share
+    /// one background pool and one device; on a saturated disk a compaction
+    /// burst while a flush is queued is what turns pipeline reads into
+    /// multi-second waits (AUD-208). The gate pauses automatic compaction
+    /// while a flush is pending or while Core is downloading, and lets it run
+    /// when e-lite drains alone. `behind` is the safety valve: above the
+    /// thresholds the debt wins over any ordering.
+    pub(super) fn compaction_gate(&self, store: &Store, overlap: bool) {
+        if !self.cfg.index.compaction_gate {
+            return;
+        }
+        let p = store.io_pressure();
+        let behind = p.level0_files >= GATE_L0_OPEN || p.pending_compaction_bytes >= GATE_DEBT_OPEN;
+        let want_close = gate_wants_close(behind, p.flush_pending(), overlap);
+        let closed = self.gate_closed.load(Ordering::Relaxed);
+        if !closed {
+            let due = self.dwell_reached(&self.gate_close_since, want_close, GATE_CLOSE_DWELL);
+            let _ = self.dwell_reached(&self.gate_open_since, false, GATE_OPEN_DWELL);
+            if !due {
+                return;
+            }
+            match store.set_auto_compaction(false) {
+                Ok(()) => {
+                    self.gate_closed.store(true, Ordering::Relaxed);
+                    crate::debug_log!(
+                        "compaction gate: closed (flush {} immutable/{} running, L0 {}, \
+                         pending {} MiB, overlap {})",
+                        p.immutable_memtables,
+                        p.running_flushes,
+                        p.level0_files,
+                        p.pending_compaction_bytes / (1024 * 1024),
+                        overlap
+                    );
+                }
+                Err(e) => crate::debug_log!("compaction gate: cannot pause: {e}"),
+            }
+        } else if behind {
+            // Debt above the safety valve: reopen now, whatever the phase.
+            self.release_compaction_gate(store, "debt above the safety valve");
+        } else if !want_close {
+            let due = self.dwell_reached(&self.gate_open_since, true, GATE_OPEN_DWELL);
+            let _ = self.dwell_reached(&self.gate_close_since, false, GATE_CLOSE_DWELL);
+            if due {
+                self.release_compaction_gate(store, "no flush and no Core download");
+            }
+        } else {
+            // Still wanted closed: keep the close timer fresh and reset the
+            // open timer so a brief gap does not reopen early.
+            let _ = self.dwell_reached(&self.gate_open_since, false, GATE_OPEN_DWELL);
+        }
+    }
+
+    fn release_compaction_gate(&self, store: &Store, why: &str) {
+        match store.set_auto_compaction(true) {
+            Ok(()) => {
+                self.gate_closed.store(false, Ordering::Relaxed);
+                crate::debug_log!("compaction gate: open ({why})");
+            }
+            Err(e) => crate::debug_log!("compaction gate: cannot resume: {e}"),
+        }
+    }
+
     /// Track the current scheduler phase and its rate. `phase`: 0 overlap
     /// (Core and e-lite both work), 1 Core paused while e-lite drains.
     pub(super) fn update_phase(&self, phase: u64, committed: u64) {
@@ -469,6 +531,23 @@ fn backlog_bytes(lag_blocks: u64, avg_block_bytes: u64) -> u64 {
     lag_blocks.saturating_mul(avg_block_bytes.max(1))
 }
 
+/// Above these the compaction debt wins over any ordering: the gate opens even
+/// with a flush queued or Core downloading.
+const GATE_L0_OPEN: u64 = 40;
+const GATE_DEBT_OPEN: u64 = 4 * 1024 * 1024 * 1024;
+/// A pause must hold for a few seconds (one call is ~1 min, so this is one
+/// call); reopening waits longer so a single quiet flush does not thrash it.
+const GATE_CLOSE_DWELL: u64 = 5;
+const GATE_OPEN_DWELL: u64 = 15;
+
+/// Pure decision for the compaction gate: compaction yields while a flush is
+/// queued (its bytes cannot wait) and while Core is downloading (the ingest
+/// path needs the device); it runs when e-lite drains alone. `behind` always
+/// wins.
+fn gate_wants_close(behind: bool, flush_pending: bool, overlap: bool) -> bool {
+    !behind && (flush_pending || overlap)
+}
+
 /// Byte watermarks for the bulk scheduler. `high` pauses Core, `low` resumes
 /// it. Reader pressure (a reader about to hit Core's prune height) forces the
 /// pause: the block may not exist any more.
@@ -495,6 +574,18 @@ mod tests {
         assert!(backlog_bytes(40_000, 512 * 1024) < high);
         assert!(backlog_bytes(14_317, 1_500_000) >= high);
         assert!(backlog_bytes(14_316, 1_500_000) < high);
+    }
+
+    #[test]
+    fn compaction_gate_yields_to_flush_and_core_but_not_to_debt() {
+        // A queued flush always wins over compaction.
+        assert!(gate_wants_close(false, true, false));
+        // Overlap phase: Core is downloading, compaction waits.
+        assert!(gate_wants_close(false, false, true));
+        // Draining alone with no flush: compaction runs.
+        assert!(!gate_wants_close(false, false, false));
+        // Debt above the safety valve opens the gate whatever else happens.
+        assert!(!gate_wants_close(true, true, true));
     }
 
     #[test]

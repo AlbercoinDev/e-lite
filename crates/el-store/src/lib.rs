@@ -138,6 +138,28 @@ pub const CF_NAMES: [&str; 7] = [
     "undo",
 ];
 
+/// Flush and compaction pressure, read from RocksDB properties at a commit
+/// boundary. The indexing gate uses it to decide which of the two heavy
+/// writers (flush or compaction) gets the device.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct IoPressure {
+    /// Immutable memtables waiting for a flush, summed across families.
+    pub immutable_memtables: u64,
+    /// Flushes currently running (DB-wide property, read once).
+    pub running_flushes: u64,
+    /// Summed L0 file count across every family.
+    pub level0_files: u64,
+    pub pending_compaction_bytes: u64,
+}
+
+impl IoPressure {
+    /// A flush is in progress or queued: its bytes cannot wait without
+    /// stopping the writers, so compaction should yield.
+    pub fn flush_pending(&self) -> bool {
+        self.immutable_memtables > 0 || self.running_flushes > 0
+    }
+}
+
 /// Layout marker inside `meta`. It catches an index built with a different
 /// width under the same SCHEMA_VERSION (the v3 branch changed the UTXO and
 /// occurrence layouts before release).
@@ -1674,6 +1696,46 @@ impl Store {
                 && ok_l0
                 && running.is_some(),
         }
+    }
+
+    /// Flush/compaction pressure for the indexing gate. Cheap property reads,
+    /// one commit apart.
+    pub fn io_pressure(&self) -> IoPressure {
+        let (immutable, _) = self.sum_cf_property("rocksdb.num-immutable-mem-table");
+        let (l0, _) = self.sum_cf_property("rocksdb.num-files-at-level0");
+        let (pending, _) = self.sum_cf_property("rocksdb.estimate-pending-compaction-bytes");
+        let running_flushes = self
+            .db
+            .property_int_value("rocksdb.num-running-flushes")
+            .ok()
+            .flatten()
+            .unwrap_or(0);
+        IoPressure {
+            immutable_memtables: immutable,
+            running_flushes,
+            level0_files: l0,
+            pending_compaction_bytes: pending,
+        }
+    }
+
+    /// Pause or resume automatic compaction on every column family.
+    ///
+    /// RocksDB flushes and compactions share one background pool and one
+    /// device; letting a compaction burst run while a flush is queued is what
+    /// turns pipeline reads into multi-second waits. Disabling auto compaction
+    /// does not abort a running job, only stops scheduling new ones.
+    ///
+    /// Note (RocksDB `db.h`): re-enabling through `SetOptions` does **not**
+    /// schedule a compaction by itself; the next flush re-triggers scoring.
+    /// Callers must not hold the gate closed longer than a flush cycle.
+    pub fn set_auto_compaction(&self, enabled: bool) -> Result<()> {
+        let value = if enabled { "false" } else { "true" };
+        for name in CF_NAMES {
+            let cf = self.cf(name)?;
+            self.db
+                .set_options_cf(&cf, &[("disable_auto_compactions", value)])?;
+        }
+        Ok(())
     }
 
     /// Force a bottommost rewrite of every column family. A plain

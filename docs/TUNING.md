@@ -312,6 +312,14 @@ inflate the `WriteBatch`.
   `WriteBufferManager` still enforces the total. The budget is fixed at
   startup; under critical memory (`MemAvailable < 256 MiB`) it is halved as a
   one-way safety valve, which can force a flush and is logged.
+- `index.compaction_gate = true` serialises the two heavy writers. RocksDB
+  flushes and compactions share one background pool and one device; the gate
+  pauses automatic compaction while a flush is queued or while Core is
+  downloading (the ingest path needs the device) and lets it run when e-lite
+  drains alone. Safety valve: it reopens at L0 40 files or 4 GiB of pending
+  compaction bytes, and a running job is never aborted. Re-enabling through
+  `SetOptions` does not schedule a compaction by itself; the next flush
+  re-triggers scoring, so the gate is never held closed across a flush cycle.
 - On an I/O-bound host the index is limited by the bytes each flush and
   compaction rewrites, not by the CPU. Three knobs trade one for the other:
   `index.compaction_rate_mib` (auto-tuned limiter for flush+compaction writes;
