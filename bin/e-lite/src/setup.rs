@@ -413,7 +413,13 @@ pub(crate) fn open_store_with(
     } else {
         tuning::auto_memtables_mib(cfg)
     };
-    let max_buffers = if ram_mib <= 2048 { 2 } else { 3 };
+    let max_buffers = if cfg.index.write_buffers > 0 {
+        cfg.index.write_buffers
+    } else if ram_mib <= 2048 {
+        2
+    } else {
+        3
+    };
     let cpus = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4);
@@ -422,7 +428,14 @@ pub(crate) fn open_store_with(
     } else {
         background_jobs
     };
-    let jobs = requested_jobs.clamp(1, 32).min(cpus.max(1)) as i32;
+    // An explicit value is used as given: background jobs spend most of their
+    // time waiting on the device, so the CPU count is not the right cap when
+    // the operator asks for more (and explicit configuration always wins).
+    let jobs = if cfg.index.background_jobs > 0 {
+        requested_jobs.clamp(1, 32) as i32
+    } else {
+        requested_jobs.clamp(1, 32).min(cpus.max(1)) as i32
+    };
     // Descriptors are shared with client sockets, Core RPC, providers and log
     // files. Reserve them explicitly instead of assuming 64 is enough.
     let fd_reserve = (cfg.server.max_clients as u64)
@@ -443,6 +456,17 @@ pub(crate) fn open_store_with(
         max_write_buffer_number: max_buffers,
         max_total_wal_bytes: ((write_mib / 2).clamp(64, 1024) as usize) * 1024 * 1024,
         background_jobs: jobs,
+        compression: if cfg.index.compression == "zstd" {
+            el_store::StoreCompression::Zstd
+        } else {
+            el_store::StoreCompression::Lz4
+        },
+        compaction_rate_bytes_per_sec: cfg.index.compaction_rate_mib * 1024 * 1024,
+        bytes_per_sync: if cfg.index.bytes_per_sync_mib > 0 {
+            cfg.index.bytes_per_sync_mib * 1024 * 1024
+        } else {
+            1024 * 1024
+        },
         max_open_files: if cfg.index.max_open_files > 0 {
             cfg.index.max_open_files as i32
         } else {

@@ -255,9 +255,25 @@ pub struct IndexCfg {
     /// small CI containers can run regtest.
     #[serde(default)]
     pub allow_low_memory: bool,
-    /// RocksDB background jobs. 0 = profile default, capped by CPU count.
+    /// RocksDB background jobs. 0 = profile default, capped by CPU count;
+    /// an explicit value is used as given (the jobs mostly wait on I/O).
     #[serde(default)]
     pub background_jobs: usize,
+    /// Memtables per column family. 0 = auto (2 at 2 GiB RAM or less, else 3).
+    #[serde(default)]
+    pub write_buffers: usize,
+    /// Compression above the bottommost level: `lz4` (default) or `zstd`.
+    /// Zstd rewrites fewer bytes per compaction and costs CPU that bulk
+    /// ingest leaves idle on an I/O-bound host.
+    #[serde(default = "d_compression")]
+    pub compression: String,
+    /// Cap for flush and compaction writes in MiB/s (0 = off). The limiter is
+    /// auto-tuned; flushes keep priority over compactions.
+    #[serde(default)]
+    pub compaction_rate_mib: u64,
+    /// `bytes_per_sync` for SST and WAL files in MiB (0 = 1 MiB).
+    #[serde(default)]
+    pub bytes_per_sync_mib: u64,
     /// Log a progress milestone every N blocks. 0 disables block milestones.
     #[serde(default = "d_milestone_blocks")]
     pub milestone_blocks: u64,
@@ -287,6 +303,10 @@ impl Default for IndexCfg {
             memory_fraction: 0.0,
             allow_low_memory: false,
             background_jobs: 0,
+            write_buffers: 0,
+            compression: d_compression(),
+            compaction_rate_mib: 0,
+            bytes_per_sync_mib: 0,
             milestone_blocks: d_milestone_blocks(),
             milestone_seconds: d_milestone_seconds(),
             follow: true,
@@ -827,6 +847,9 @@ fn d_batch() -> u32 {
 fn d_profile() -> String {
     "auto".to_string()
 }
+fn d_compression() -> String {
+    "lz4".to_string()
+}
 fn d_milestone_blocks() -> u64 {
     10_000
 }
@@ -1303,6 +1326,18 @@ impl Config {
         }
         if self.index.cache_mib != 0 && self.index.cache_mib < 8 {
             return Err("[index] cache_mib must be 0 (auto) or >= 8".to_string());
+        }
+        if !matches!(self.index.compression.as_str(), "lz4" | "zstd") {
+            return Err("[index] compression must be lz4 or zstd".to_string());
+        }
+        if self.index.write_buffers > 8 {
+            return Err("[index] write_buffers must be 0 (auto) or <= 8".to_string());
+        }
+        if self.index.compaction_rate_mib > 100_000 {
+            return Err("[index] compaction_rate_mib is out of range".to_string());
+        }
+        if self.index.bytes_per_sync_mib > 64 {
+            return Err("[index] bytes_per_sync_mib must be 0 (1 MiB) or <= 64".to_string());
         }
         if self.index.write_buffer_mib != 0 && self.index.write_buffer_mib < 16 {
             return Err("[index] write_buffer_mib must be 0 (auto) or >= 16".to_string());
@@ -1939,5 +1974,40 @@ mod tests {
         std::fs::write(&path, "[index]\nnot_a_real_key = 1\n").unwrap();
         assert!(Config::load(Some(path.to_str().unwrap())).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn io_knobs_are_opt_in_and_validated() {
+        let cfg = Config::default();
+        assert_eq!(cfg.index.compression, "lz4");
+        assert_eq!(cfg.index.compaction_rate_mib, 0);
+        assert_eq!(cfg.index.bytes_per_sync_mib, 0);
+        assert_eq!(cfg.index.write_buffers, 0);
+        assert!(cfg.validate().is_ok());
+
+        let cfg = Config::load_with_overrides(
+            None,
+            &[
+                "index.compression=zstd".to_string(),
+                "index.compaction_rate_mib=24".to_string(),
+                "index.bytes_per_sync_mib=8".to_string(),
+                "index.write_buffers=4".to_string(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(cfg.index.compression, "zstd");
+        assert_eq!(cfg.index.compaction_rate_mib, 24);
+        assert_eq!(cfg.index.bytes_per_sync_mib, 8);
+        assert_eq!(cfg.index.write_buffers, 4);
+
+        let mut bad = Config::default();
+        bad.index.compression = "lz4hc".to_string();
+        let err = bad.validate().unwrap_err();
+        assert!(err.contains("compression"), "{err}");
+
+        let mut bad = Config::default();
+        bad.index.write_buffers = 9;
+        let err = bad.validate().unwrap_err();
+        assert!(err.contains("write_buffers"), "{err}");
     }
 }

@@ -312,6 +312,15 @@ inflate the `WriteBatch`.
   `WriteBufferManager` still enforces the total. The budget is fixed at
   startup; under critical memory (`MemAvailable < 256 MiB`) it is halved as a
   one-way safety valve, which can force a flush and is logged.
+- On an I/O-bound host the index is limited by the bytes each flush and
+  compaction rewrites, not by the CPU. Three knobs trade one for the other:
+  `index.compaction_rate_mib` (auto-tuned limiter for flush+compaction writes;
+  flushes keep priority, so the ingest path stops waiting seconds for reads),
+  `index.compression = "zstd"` (fewer bytes per rewrite, CPU that bulk ingest
+  leaves idle) and `index.bytes_per_sync_mib` (fewer, larger syncs). The
+  measurements and the reasoning are in
+  [`benchmarks/mainnet-ibd-io.md`](benchmarks/mainnet-ibd-io.md); the defaults
+  are unchanged and each knob is opt-in.
 - `[core] io_priority = 0..7` applies best-effort `ionice` to a Core launched
   or adopted by e-lite. It is a warning, not fatal, when the kernel does not
   support it (NVMe `none`).

@@ -72,7 +72,15 @@ memory_fraction = 0                 # hard ceiling over effective RAM; 0 = 0.75.
                                     # raised: cache+memtables+runtime always fit.
 allow_low_memory = false            # skip the minimum-RAM check (unsupported;
                                     # mainnet needs an 8 GB class machine, others 4 GB)
-background_jobs = 0                 # RocksDB jobs; 0 = plan (ssd/nvme: physical cores, 2..8; hdd: 2; virtual/zfs: 2..4)
+background_jobs = 0                 # RocksDB jobs; 0 = plan (ssd/nvme: physical cores, 2..8; hdd: 2; virtual/zfs: 2..4).
+                                    # An explicit value is used as given, not capped by the CPU count.
+write_buffers = 0                   # memtables per column family; 0 = 2 at 2 GiB RAM or less, else 3
+compression = "lz4"                 # lz4 | zstd above the bottommost level (always Zstd there).
+                                    # zstd rewrites fewer bytes per compaction and spends CPU that
+                                    # bulk ingest leaves idle on an I/O-bound host.
+compaction_rate_mib = 0             # cap flush+compaction writes in MiB/s; 0 = off. The limiter is
+                                    # auto-tuned and flushes keep priority over compactions.
+bytes_per_sync_mib = 0              # SST/WAL bytes_per_sync in MiB; 0 = 1 MiB
 # ZFS: e-lite reads the ARC size and warns when it is uncapped; set
 # zfs_arc_max yourself (docs/TUNING.md). e-lite never writes it.
 milestone_blocks = 10000            # progress report every N blocks (0 = off)

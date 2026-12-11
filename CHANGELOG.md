@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- Bulk-ingest I/O controls, aimed at the bottleneck measured on a live mainnet
+  run (`docs/benchmarks/mainnet-ibd-io.md`, AUD-208): `index.compaction_rate_mib`
+  installs an auto-tuned flush/compaction rate limiter so a compaction burst
+  cannot turn pipeline reads into multi-second waits; `index.compression`
+  selects `zstd` above the bottommost level (fewer bytes rewritten, CPU that
+  bulk ingest leaves idle); `index.bytes_per_sync_mib` raises the SST/WAL sync
+  granularity; `index.write_buffers` sets the memtables per column family; and
+  an explicit `index.background_jobs` is no longer capped by the CPU count.
+  Every default is unchanged (`0`/`lz4`/`1 MiB`/`3`), so existing runs behave
+  exactly as before unless a value is set.
+
 - Index size and compaction: the bottommost RocksDB level is now written with
   Zstd (the upper levels stay on LZ4), levels are sized from the actual data
   (`level_compaction_dynamic_level_bytes`) and SST files target 256 MiB

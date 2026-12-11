@@ -332,6 +332,23 @@ pub struct Store {
     blkinfo: RwLock<BlkInfo>,
 }
 
+/// Compression for the levels above the bottommost one. The bottommost level
+/// always uses Zstd (`BOTTOMMOST_COMPRESSION`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoreCompression {
+    Lz4,
+    Zstd,
+}
+
+impl StoreCompression {
+    fn db_type(self) -> DBCompressionType {
+        match self {
+            StoreCompression::Lz4 => DBCompressionType::Lz4,
+            StoreCompression::Zstd => DBCompressionType::Zstd,
+        }
+    }
+}
+
 /// Tunables for the RocksDB instance. `Store::open` uses conservative
 /// defaults; the daemon can raise them from the config.
 #[derive(Debug, Clone)]
@@ -346,6 +363,17 @@ pub struct StoreOptions {
     /// Descriptors kept free for everything that is not RocksDB.
     pub fd_reserve: u64,
     pub background_jobs: i32,
+    /// Compression above the bottommost level. Bulk ingest is bound by the
+    /// bytes each compaction rewrites, and the CPU is idle while it waits, so
+    /// Zstd can be cheaper overall than LZ4 on a slow device.
+    pub compression: StoreCompression,
+    /// Cap for flush and compaction writes, in bytes per second (`0` disables
+    /// it). The limiter is auto-tuned: it starts at this value and adapts.
+    /// Flushes have priority over compactions, so a burst of compaction does
+    /// not turn pipeline reads into multi-second waits.
+    pub compaction_rate_bytes_per_sec: u64,
+    /// `bytes_per_sync` for SST and WAL files.
+    pub bytes_per_sync: u64,
     /// Paths skipped by `disk_usage_bytes` (Core datadir, logs, snapshots).
     pub exclude_paths: Vec<PathBuf>,
 }
@@ -362,6 +390,9 @@ impl Default for StoreOptions {
             max_open_files: 8192,
             fd_reserve: 320,
             background_jobs: 4,
+            compression: StoreCompression::Lz4,
+            compaction_rate_bytes_per_sec: 0,
+            bytes_per_sync: 1024 * 1024,
             exclude_paths: Vec::new(),
         }
     }
@@ -611,10 +642,11 @@ impl Store {
         // `utxo` and range scans on `history`, so an 8 MiB per-CF default is
         // useless on mainnet.
         let cache = Cache::new_lru_cache(store_opts.cache_bytes.max(8 * 1024 * 1024));
+        let compression = store_opts.compression.db_type();
         let mut opts = Options::default();
         opts.create_if_missing(true);
         opts.create_missing_column_families(true);
-        opts.set_compression_type(DBCompressionType::Lz4);
+        opts.set_compression_type(compression);
         opts.set_bottommost_compression_type(BOTTOMMOST_COMPRESSION);
         // Size the levels from the actual data instead of a fixed fan-out:
         // less space amplification and fewer rewrites once the index is large.
@@ -644,8 +676,21 @@ impl Store {
         );
         opts.set_write_buffer_manager(&write_buffer_manager);
         opts.set_max_background_jobs(store_opts.background_jobs.max(1));
-        opts.set_bytes_per_sync(1024 * 1024);
-        opts.set_wal_bytes_per_sync(1024 * 1024);
+        // Compaction and flush share the device with the ingest path. A limiter
+        // keeps a compaction burst from turning pipeline reads into
+        // multi-second waits; the auto-tuned variant adapts to the device.
+        // It must be set before `bytes_per_sync`, which the limiter otherwise
+        // forces back to 1 MiB.
+        if store_opts.compaction_rate_bytes_per_sec > 0 {
+            opts.set_auto_tuned_ratelimiter(
+                store_opts.compaction_rate_bytes_per_sec as i64,
+                100_000,
+                10,
+            );
+        }
+        let per_sync = store_opts.bytes_per_sync.max(64 * 1024);
+        opts.set_bytes_per_sync(per_sync);
+        opts.set_wal_bytes_per_sync(per_sync);
         opts.set_write_buffer_size(per_cf_write);
         opts.set_max_write_buffer_number(max_buffers as i32);
         // Every block writes to most column families in one batch. Flushing them
@@ -655,7 +700,7 @@ impl Store {
         let mut descriptors = Vec::new();
         for name in CF_NAMES {
             let mut cf_opts = Options::default();
-            cf_opts.set_compression_type(DBCompressionType::Lz4);
+            cf_opts.set_compression_type(compression);
             cf_opts.set_bottommost_compression_type(BOTTOMMOST_COMPRESSION);
             cf_opts.set_level_compaction_dynamic_level_bytes(true);
             cf_opts.set_target_file_size_base(TARGET_FILE_SIZE_BASE);
@@ -2422,6 +2467,51 @@ mod tests {
             Err(e) => e.to_string(),
         };
         assert!(err.contains("layout is missing"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn io_options_open_write_and_reopen() {
+        let _guard = serial();
+        let dir = tmp("io-options");
+        let script = ScriptHash::from_script(b"\x51");
+        let txid = Hash32::from_hex(&"66".repeat(32)).unwrap();
+        let op = Outpoint { txid, vout: 1 };
+        let val = UtxoValue {
+            value_sat: 1234,
+            script_hash: script,
+            creation_txnum: 0,
+        };
+        let opts = StoreOptions {
+            compression: StoreCompression::Zstd,
+            compaction_rate_bytes_per_sec: 24 * 1024 * 1024,
+            bytes_per_sync: 8 * 1024 * 1024,
+            max_write_buffer_number: 4,
+            ..StoreOptions::default()
+        };
+        {
+            let s = Store::open_with(&dir, opts).unwrap();
+            let mut b = Store::batch();
+            put_block_at(&s, &mut b, 0, 0, 1);
+            s.put_utxo(&mut b, &op, &val).unwrap();
+            s.merge_history(&mut b, script, &codec::history_entry(0, 0).unwrap())
+                .unwrap();
+            let tip = IndexedTip {
+                height: 0,
+                block_hash: Hash32([7u8; 32]),
+                schema_version: SCHEMA_VERSION,
+                txnum: 1,
+            };
+            s.commit(b, &tip, &[txid]).unwrap();
+            s.sync_blkinfo(0);
+            s.compact_all().unwrap();
+        }
+        // Reopening with the defaults must read a database written with Zstd
+        // and the limiter: mixed compression is not a schema change.
+        let s = Store::open(&dir).unwrap();
+        s.sync_blkinfo(0);
+        assert_eq!(s.get_utxo(&op).unwrap().map(|v| v.value_sat), Some(1234));
+        assert_eq!(s.history_for_script(script).unwrap().len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

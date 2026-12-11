@@ -112,7 +112,11 @@ ends the command quietly by SIGPIPE (shell status 141). `run`, `serve` and
 | `--set index.memory_reserve_mib=<n>` | `index.memory_reserve_mib` | `0` (clamp(effective/8, 2-4 GiB)) |
 | `--set index.memory_fraction=<f>` | `index.memory_fraction` | `0` (0.75 of **effective** RAM) |
 | `--allow-low-memory` | `index.allow_low_memory` | `false` (unsupported; CI/regtest only) |
-| `--set index.background_jobs=<n>` | `index.background_jobs` | `0` (profile, capped by CPUs) |
+| `--set index.background_jobs=<n>` | `index.background_jobs` | `0` (profile, capped by CPUs; an explicit value is not capped) |
+| `--set index.write_buffers=<n>` | `index.write_buffers` | `0` (2 at 2 GiB RAM or less, else 3; max 8) |
+| `--set index.compression=<lz4\|zstd>` | `index.compression` | `lz4` above the bottommost level (always Zstd there) |
+| `--set index.compaction_rate_mib=<n>` | `index.compaction_rate_mib` | `0` (off; auto-tuned flush+compaction limiter) |
+| `--set index.bytes_per_sync_mib=<n>` | `index.bytes_per_sync_mib` | `0` (1 MiB) |
 | `--set index.commit_interval_ms=<n>` | `index.commit_interval_ms` | `0` (profile; 500..30000) |
 | `--set index.commit_sync=<mode>` | `index.commit_sync` | `auto` (`txids` in bulk, `always` live) |
 | `--set index.prefetch_blocks=<n>` | `index.prefetch_blocks` | `0` (auto; >0 caps the window) |
