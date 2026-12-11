@@ -81,6 +81,11 @@ compression = "lz4"                 # lz4 | zstd above the bottommost level (alw
 compaction_rate_mib = 0             # cap flush+compaction writes in MiB/s; 0 = off. The limiter is
                                     # auto-tuned and flushes keep priority over compactions.
 bytes_per_sync_mib = 0              # SST/WAL bytes_per_sync in MiB; 0 = 1 MiB
+level0_trigger = 0                  # L0 files per compaction; 0 = 4. Higher batches more
+                                    # files per job: less write amplification, more space
+level_multiplier = 0                # max_bytes_for_level_multiplier; 0 = 10. Higher means
+                                    # fewer levels and fewer rewrites at the same size.
+target_file_size_mib = 0            # SST target size; 0 = 256 MiB
 compaction_gate = false             # pause auto compaction while a flush is queued or
                                     # while Core downloads. Measured NEGATIVE on a saturated
                                     # single disk (see docs/benchmarks/mainnet-ibd-io.md):

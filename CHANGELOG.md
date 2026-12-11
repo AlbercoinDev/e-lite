@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Compaction geometry is configurable: `index.level0_trigger` (default 4),
+  `index.level_multiplier` (default 10) and `index.target_file_size_mib`
+  (default 256). Raising them batches more data per compaction job, which is
+  the only lever that reduces the write amplification of a growing index on
+  a single disk; defaults are unchanged.
+
 - New opt-in `index.compaction_gate`: pauses automatic compaction while a
   flush is queued or while Core is downloading, and resumes it when e-lite
   drains alone. Flushes never wait (the ingest path keeps the device) and the

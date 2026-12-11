@@ -312,6 +312,11 @@ inflate the `WriteBatch`.
   `WriteBufferManager` still enforces the total. The budget is fixed at
   startup; under critical memory (`MemAvailable < 256 MiB`) it is halved as a
   one-way safety valve, which can force a flush and is logged.
+- The write amplification of a growing index is the single biggest cost on a
+  slow disk (measured: 25-30 MiB/s written to ingest 1-2 MiB/s of blocks).
+  `index.level0_trigger`, `index.level_multiplier` and
+  `index.target_file_size_mib` trade space amplification for fewer, larger
+  compaction jobs; the defaults (4 / 10 / 256 MiB) are unchanged.
 - `index.compaction_gate = true` serialises the two heavy writers. **Measured
   negative on a saturated single disk** (2026-12-11: 3,181 and 2,875 tx/s vs
   3,378 without it): with 2 GiB memtables a flush lasts 30-40 s, the gate stays

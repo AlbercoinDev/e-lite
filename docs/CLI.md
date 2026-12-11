@@ -118,6 +118,9 @@ ends the command quietly by SIGPIPE (shell status 141). `run`, `serve` and
 | `--set index.compaction_rate_mib=<n>` | `index.compaction_rate_mib` | `0` (off; auto-tuned flush+compaction limiter) |
 | `--set index.bytes_per_sync_mib=<n>` | `index.bytes_per_sync_mib` | `0` (1 MiB) |
 | `--set index.compaction_gate=true` | `index.compaction_gate` | `false` |
+| `--set index.level0_trigger=<n>` | `index.level0_trigger` | `0` (4 files) |
+| `--set index.level_multiplier=<f>` | `index.level_multiplier` | `0` (10) |
+| `--set index.target_file_size_mib=<n>` | `index.target_file_size_mib` | `0` (256 MiB) |
 | `--set index.commit_interval_ms=<n>` | `index.commit_interval_ms` | `0` (profile; 500..30000) |
 | `--set index.commit_sync=<mode>` | `index.commit_sync` | `auto` (`txids` in bulk, `always` live) |
 | `--set index.prefetch_blocks=<n>` | `index.prefetch_blocks` | `0` (auto; >0 caps the window) |

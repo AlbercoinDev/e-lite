@@ -274,6 +274,17 @@ pub struct IndexCfg {
     /// `bytes_per_sync` for SST and WAL files in MiB (0 = 1 MiB).
     #[serde(default)]
     pub bytes_per_sync_mib: u64,
+    /// L0 files that trigger a compaction (2..64). Higher batches more files
+    /// into one job: less write amplification, more space amplification.
+    #[serde(default)]
+    pub level0_trigger: i32,
+    /// `max_bytes_for_level_multiplier` (2..50). Higher means fewer levels and
+    /// fewer rewrites at the same total size.
+    #[serde(default)]
+    pub level_multiplier: f64,
+    /// `target_file_size_base` in MiB (0 = 256 MiB).
+    #[serde(default)]
+    pub target_file_size_mib: u64,
     /// Serialise the two heavy writers: pause automatic compaction while a
     /// flush is queued or while Core is downloading, and let it run when the
     /// index drains alone. Opt-in; safety valves open the gate when the
@@ -314,6 +325,9 @@ impl Default for IndexCfg {
             compaction_rate_mib: 0,
             bytes_per_sync_mib: 0,
             compaction_gate: false,
+            level0_trigger: 0,
+            level_multiplier: 0.0,
+            target_file_size_mib: 0,
             milestone_blocks: d_milestone_blocks(),
             milestone_seconds: d_milestone_seconds(),
             follow: true,
@@ -1333,6 +1347,17 @@ impl Config {
         }
         if self.index.cache_mib != 0 && self.index.cache_mib < 8 {
             return Err("[index] cache_mib must be 0 (auto) or >= 8".to_string());
+        }
+        if self.index.level0_trigger != 0 && !(2..=64).contains(&self.index.level0_trigger) {
+            return Err("[index] level0_trigger must be 0 (4) or 2..64".to_string());
+        }
+        if self.index.level_multiplier != 0.0
+            && !(2.0..=50.0).contains(&self.index.level_multiplier)
+        {
+            return Err("[index] level_multiplier must be 0 (10) or 2..50".to_string());
+        }
+        if self.index.target_file_size_mib != 0 && self.index.target_file_size_mib < 16 {
+            return Err("[index] target_file_size_mib must be 0 (256) or >= 16".to_string());
         }
         if !matches!(self.index.compression.as_str(), "lz4" | "zstd") {
             return Err("[index] compression must be lz4 or zstd".to_string());

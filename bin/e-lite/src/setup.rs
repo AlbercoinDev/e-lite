@@ -462,6 +462,21 @@ pub(crate) fn open_store_with(
             el_store::StoreCompression::Lz4
         },
         compaction_rate_bytes_per_sec: cfg.index.compaction_rate_mib * 1024 * 1024,
+        level0_trigger: if cfg.index.level0_trigger > 0 {
+            cfg.index.level0_trigger
+        } else {
+            el_store::StoreOptions::default().level0_trigger
+        },
+        level_multiplier: if cfg.index.level_multiplier > 0.0 {
+            cfg.index.level_multiplier
+        } else {
+            el_store::StoreOptions::default().level_multiplier
+        },
+        target_file_size: if cfg.index.target_file_size_mib > 0 {
+            cfg.index.target_file_size_mib * 1024 * 1024
+        } else {
+            el_store::StoreOptions::default().target_file_size
+        },
         bytes_per_sync: if cfg.index.bytes_per_sync_mib > 0 {
             cfg.index.bytes_per_sync_mib * 1024 * 1024
         } else {

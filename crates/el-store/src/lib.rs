@@ -396,6 +396,15 @@ pub struct StoreOptions {
     pub compaction_rate_bytes_per_sec: u64,
     /// `bytes_per_sync` for SST and WAL files.
     pub bytes_per_sync: u64,
+    /// L0 files that trigger a compaction. A higher value batches more files
+    /// into one job: fewer, larger rewrites and less write amplification, at
+    /// the cost of more space amplification and a longer L0 tail.
+    pub level0_trigger: i32,
+    /// `max_bytes_for_level_multiplier`: how much bigger each level is than
+    /// the previous one. Larger means fewer levels and fewer rewrites.
+    pub level_multiplier: f64,
+    /// `target_file_size_base` for SST files.
+    pub target_file_size: u64,
     /// Paths skipped by `disk_usage_bytes` (Core datadir, logs, snapshots).
     pub exclude_paths: Vec<PathBuf>,
 }
@@ -415,6 +424,9 @@ impl Default for StoreOptions {
             compression: StoreCompression::Lz4,
             compaction_rate_bytes_per_sec: 0,
             bytes_per_sync: 1024 * 1024,
+            level0_trigger: 4,
+            level_multiplier: 10.0,
+            target_file_size: TARGET_FILE_SIZE_BASE,
             exclude_paths: Vec::new(),
         }
     }
@@ -673,7 +685,9 @@ impl Store {
         // Size the levels from the actual data instead of a fixed fan-out:
         // less space amplification and fewer rewrites once the index is large.
         opts.set_level_compaction_dynamic_level_bytes(true);
-        opts.set_target_file_size_base(TARGET_FILE_SIZE_BASE);
+        opts.set_target_file_size_base(store_opts.target_file_size.max(1024 * 1024));
+        opts.set_level_zero_file_num_compaction_trigger(store_opts.level0_trigger.clamp(2, 64));
+        opts.set_max_bytes_for_level_multiplier(store_opts.level_multiplier.clamp(2.0, 50.0));
         let max_buffers = store_opts.max_write_buffer_number.clamp(1, 6);
         let per_cf_write = per_cf_write_buffer_bytes(
             store_opts.write_buffer_total_bytes,
@@ -725,7 +739,11 @@ impl Store {
             cf_opts.set_compression_type(compression);
             cf_opts.set_bottommost_compression_type(BOTTOMMOST_COMPRESSION);
             cf_opts.set_level_compaction_dynamic_level_bytes(true);
-            cf_opts.set_target_file_size_base(TARGET_FILE_SIZE_BASE);
+            cf_opts.set_target_file_size_base(store_opts.target_file_size.max(1024 * 1024));
+            cf_opts
+                .set_level_zero_file_num_compaction_trigger(store_opts.level0_trigger.clamp(2, 64));
+            cf_opts
+                .set_max_bytes_for_level_multiplier(store_opts.level_multiplier.clamp(2.0, 50.0));
             cf_opts.set_write_buffer_size(weighted_write_buffer(
                 store_opts.write_buffer_total_bytes,
                 name,
