@@ -717,6 +717,20 @@ impl Indexer {
         pending.remove(&index)
     }
 
+    /// Re-evaluate the compaction gate between blocks of a long call. A bulk
+    /// call can run for several minutes, and the gate has to react to a flush
+    /// in seconds, not at the next commit boundary: a 512-block call at this
+    /// chain density is 5-7 minutes, which was long enough for L0 to go from 21
+    /// to 72 files with compaction paused.
+    fn live_gate_check(&self, last_check: &mut Instant) {
+        if !self.cfg.index.compaction_gate || last_check.elapsed() < Duration::from_secs(5) {
+            return;
+        }
+        *last_check = Instant::now();
+        let overlap = self.phase.load(Ordering::Relaxed) == 0;
+        self.compaction_gate(&self.store, overlap);
+    }
+
     /// Re-evaluate the lag guard between blocks of a long call, from the 1 Hz
     /// Core observation, so a pruning Core cannot outrun the index while a
     /// 512-block call is in progress.
@@ -935,6 +949,7 @@ impl Indexer {
         let mut result: R<()> = Ok(());
         let mut paused_by_disk = false;
         let mut last_lag_check = Instant::now();
+        let mut last_gate_check = Instant::now();
         // Give the supervisor a chance to prune/act even when a 512-block
         // catch-up call is slow; this bounds prune latency independently of
         // the number of blocks processed.
@@ -994,6 +1009,7 @@ impl Indexer {
                     group.last_ms = t0.elapsed().as_millis() as u64;
                     self.tunables.record_apply(t0.elapsed());
                     self.live_lag_check(&info, committed_height, &mut last_lag_check);
+                    self.live_gate_check(&mut last_gate_check);
                 }
                 Err(e) => {
                     result = Err(e.into());

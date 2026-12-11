@@ -1999,6 +1999,7 @@ mod tests {
                 "index.compaction_rate_mib=24".to_string(),
                 "index.bytes_per_sync_mib=8".to_string(),
                 "index.write_buffers=4".to_string(),
+                "index.compaction_gate=true".to_string(),
             ],
         )
         .unwrap();
@@ -2006,6 +2007,7 @@ mod tests {
         assert_eq!(cfg.index.compaction_rate_mib, 24);
         assert_eq!(cfg.index.bytes_per_sync_mib, 8);
         assert_eq!(cfg.index.write_buffers, 4);
+        assert!(cfg.index.compaction_gate);
 
         let mut bad = Config::default();
         bad.index.compression = "lz4hc".to_string();
