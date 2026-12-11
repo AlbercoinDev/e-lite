@@ -97,6 +97,37 @@ From the running DB's `LOG` and `OPTIONS`:
    cheapest large win available on this box (410 GiB free; index ~200-250 GB
    projected). It was explicitly deferred by the owner in favour of tuning.
 
+## Measured outcomes of the changes (2026-12-11)
+
+Same host, same corpus, from the live `monitor.csv` (windows with the same
+build; `MB/s` is blocks per second times the average block size, which removes
+the growing-density bias of a transaction count):
+
+| Configuration | Window | tx/s | b/s | MB/s of blocks |
+|---|---:|---:|---:|---:|
+| 1024 MiB memtables, no gate | 60 min | 3,155 | 2.48 | ~1.9 |
+| **2048 MiB memtables, no gate** | 120 min | **3,378** | 2.24 | **~2.1** |
+| 2048 MiB, gate (commit-boundary reaction) | 431 min | 3,181 | 1.44 | ~1.6 |
+| 2048 MiB, gate (5 s reaction) | 51 min | 2,875 | 1.32 | ~1.5 |
+
+Conclusions:
+
+- **Zstd + `background_jobs = 6` is the only change that paid**: ~+40-50 % over
+  the LZ4/4-job baseline of the same morning (2,143 → 3,378 tx/s).
+- **The compaction rate limiter is harmful**: it throttles flushes too (they
+  share the limiter), and a 7-family flush round then takes 42 s of stall
+  (P50), worse than the 8-9 s baseline.
+- **The flush/compaction gate is negative on a saturated single disk**: with
+  2 GiB memtables each flush is 30-40 s, so the gate keeps compaction closed
+  long enough for L0 to reach 40-72 files; the safety valve reopens it, a flush
+  arrives, it closes again, and the I/O is spent on transitions. It stays in
+  the tree as an opt-in (`index.compaction_gate = false`), not as a default.
+- Memtable size is a plateau (1024/2048/3072 all 3,150-3,380 tx/s).
+
+**Design constraint:** the product must stay fast on a single disk. These
+measurements are all from one SATA SSD shared by Core, the index and its
+compaction; no configuration gets past ~2.1 MB/s of chain per second on it.
+
 ## What not to do, and why
 
 - **Stricter Core/e-lite serialisation**: 14 % measured headroom, and it stops

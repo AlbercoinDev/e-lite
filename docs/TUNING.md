@@ -312,7 +312,12 @@ inflate the `WriteBatch`.
   `WriteBufferManager` still enforces the total. The budget is fixed at
   startup; under critical memory (`MemAvailable < 256 MiB`) it is halved as a
   one-way safety valve, which can force a flush and is logged.
-- `index.compaction_gate = true` serialises the two heavy writers. RocksDB
+- `index.compaction_gate = true` serialises the two heavy writers. **Measured
+  negative on a saturated single disk** (2026-12-11: 3,181 and 2,875 tx/s vs
+  3,378 without it): with 2 GiB memtables a flush lasts 30-40 s, the gate stays
+  closed, L0 grows to 40-72 files and the I/O is spent on transitions. It is
+  useful on a disk with headroom, not as a default; the details are in
+  [`benchmarks/mainnet-ibd-io.md`](benchmarks/mainnet-ibd-io.md). RocksDB
   flushes and compactions share one background pool and one device; the gate
   pauses automatic compaction while a flush is queued or while Core is
   downloading (the ingest path needs the device) and lets it run when e-lite

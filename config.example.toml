@@ -82,8 +82,9 @@ compaction_rate_mib = 0             # cap flush+compaction writes in MiB/s; 0 = 
                                     # auto-tuned and flushes keep priority over compactions.
 bytes_per_sync_mib = 0              # SST/WAL bytes_per_sync in MiB; 0 = 1 MiB
 compaction_gate = false             # pause auto compaction while a flush is queued or
-                                    # while Core downloads; it runs when e-lite drains
-                                    # alone. Safety valve: opens at L0 40 / 4 GiB debt.
+                                    # while Core downloads. Measured NEGATIVE on a saturated
+                                    # single disk (see docs/benchmarks/mainnet-ibd-io.md):
+                                    # useful only when the device has headroom.
 # ZFS: e-lite reads the ARC size and warns when it is uncapped; set
 # zfs_arc_max yourself (docs/TUNING.md). e-lite never writes it.
 milestone_blocks = 10000            # progress report every N blocks (0 = off)
