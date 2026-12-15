@@ -298,6 +298,17 @@ impl std::fmt::Display for StoreError {
 
 impl std::error::Error for StoreError {}
 
+impl StoreError {
+    /// RocksDB could not take its lock: another process still holds the
+    /// database (typically a previous instance that was just killed and has
+    /// not finished exiting). The open fails before touching any data, so a
+    /// bounded retry is safe; every other error is final.
+    pub fn is_lock_busy(&self) -> bool {
+        self.0.contains("While lock file")
+            || (self.0.contains("LOCK") && self.0.contains("Resource temporarily unavailable"))
+    }
+}
+
 impl From<String> for StoreError {
     fn from(s: String) -> Self {
         StoreError(s)
@@ -752,8 +763,10 @@ impl Store {
             cf_opts.set_max_write_buffer_number(max_buffers as i32);
             cf_opts.set_write_buffer_manager(&write_buffer_manager);
             // Bulky sequential ingest: read compaction input in large chunks.
-            // With dynamic level bytes the level sizing follows the data; this
-            // base remains the documented level-1 target for a non-dynamic run.
+            // With dynamic level bytes the level sizes are derived from the
+            // data; this base is still the reference point the dynamic targets
+            // are computed from (and the point up to which L0 merges into the
+            // bottom level), not a level-1 target.
             cf_opts.set_compaction_readahead_size(2 * 1024 * 1024);
             cf_opts.set_max_bytes_for_level_base(512 * 1024 * 1024);
             let mut table = BlockBasedOptions::default();
@@ -1932,6 +1945,37 @@ impl Store {
         acc
     }
 
+    /// Cheap disk breakdown for the status endpoint and the milestone log:
+    /// RocksDB's `total-sst-files-size` plus the regular files at the top of
+    /// the data directory (WAL, MANIFEST, LOG, txids.dat, log, snapshots). It
+    /// never descends into subdirectories: on mainnet `rawtx-cache` alone can
+    /// hold tens of thousands of files and the recursive walk took minutes
+    /// under I/O load. Subdirectories other than the cache (tls, tor) are a
+    /// few kilobytes and are left out on purpose.
+    pub fn disk_usage_fast_bytes(&self) -> u64 {
+        let (sst, _) = self.sum_cf_property("rocksdb.total-sst-files-size");
+        let mut top = 0u64;
+        if let Ok(rd) = std::fs::read_dir(&self.path) {
+            for e in rd.flatten() {
+                let path = e.path();
+                if self
+                    .exclude
+                    .iter()
+                    .any(|x| path == *x || path.starts_with(x))
+                {
+                    continue;
+                }
+                if let Ok(md) = e.metadata() {
+                    let is_sst = path.extension().map(|x| x == "sst").unwrap_or(false);
+                    if md.is_file() && !is_sst {
+                        top = top.saturating_add(md.len());
+                    }
+                }
+            }
+        }
+        top.saturating_add(sst)
+    }
+
     pub fn txids_path(&self) -> &Path {
         &self.txids_path
     }
@@ -2592,6 +2636,151 @@ mod tests {
         s.sync_blkinfo(0);
         assert_eq!(s.get_utxo(&op).unwrap().map(|v| v.value_sat), Some(1234));
         assert_eq!(s.history_for_script(script).unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lock_busy_is_classified() {
+        let real = StoreError(
+            "rocksdb: IO error: While lock file: /data/LOCK: Resource temporarily unavailable"
+                .to_string(),
+        );
+        assert!(real.is_lock_busy());
+        assert!(!StoreError("rocksdb: Corruption: checksum mismatch".to_string()).is_lock_busy());
+        assert!(
+            !StoreError("rocksdb: IO error: No such file or directory".to_string()).is_lock_busy()
+        );
+        assert!(!StoreError("layout is missing".to_string()).is_lock_busy());
+    }
+
+    #[test]
+    fn opening_a_locked_store_reports_lock_busy() {
+        let _guard = serial();
+        let dir = tmp("lock-busy");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("LOCK"), b"").unwrap();
+        // fcntl locks never conflict inside one process: take it from another.
+        let mut holder = match std::process::Command::new("python3")
+            .arg("-c")
+            .arg(
+                "import fcntl,sys,time\n\
+                 f=open(sys.argv[1],'r+b')\n\
+                 fcntl.lockf(f,fcntl.LOCK_EX)\n\
+                 print('locked',flush=True)\n\
+                 time.sleep(30)",
+            )
+            .arg(dir.join("LOCK"))
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+        {
+            Ok(child) => child,
+            Err(_) => {
+                let _ = std::fs::remove_dir_all(&dir);
+                return;
+            }
+        };
+        // Wait until the child reports the lock is held.
+        if let Some(out) = holder.stdout.as_mut() {
+            let mut line = String::new();
+            let _ = std::io::BufRead::read_line(&mut std::io::BufReader::new(out), &mut line);
+        }
+        let err = match Store::open(&dir) {
+            Ok(_) => panic!("the LOCK is held by another process"),
+            Err(e) => e,
+        };
+        assert!(err.is_lock_busy(), "{err}");
+        let _ = holder.kill();
+        let _ = holder.wait();
+        let reopened = Store::open(&dir).expect("the lock is released after the holder dies");
+        drop(reopened);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fast_disk_usage_skips_subdirectories() {
+        let _guard = serial();
+        let dir = tmp("fast-usage");
+        let script = ScriptHash::from_script(b"\x52");
+        let txid = Hash32::from_hex(&"77".repeat(32)).unwrap();
+        let op = Outpoint { txid, vout: 0 };
+        let val = UtxoValue {
+            value_sat: 42,
+            script_hash: script,
+            creation_txnum: 0,
+        };
+        let s = Store::open(&dir).unwrap();
+        let mut b = Store::batch();
+        put_block_at(&s, &mut b, 0, 0, 1);
+        s.put_utxo(&mut b, &op, &val).unwrap();
+        s.merge_history(&mut b, script, &codec::history_entry(0, 0).unwrap())
+            .unwrap();
+        let tip = IndexedTip {
+            height: 0,
+            block_hash: Hash32([9u8; 32]),
+            schema_version: SCHEMA_VERSION,
+            txnum: 1,
+        };
+        s.commit(b, &tip, &[txid]).unwrap();
+        s.flush().unwrap();
+        // A cache-like subdirectory: the old recursive walk counted it, the
+        // fast breakdown must not descend into it.
+        let cache = dir.join("rawtx-cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::write(cache.join("a.tx"), vec![0u8; 4096]).unwrap();
+        let fast = s.disk_usage_fast_bytes();
+        let full = s.disk_usage_bytes();
+        assert!(fast > 0, "{fast}");
+        assert!(
+            full >= fast + 4096,
+            "fast={fast} full={full}: the cache subdirectory must be skipped by the fast path"
+        );
+        assert!(
+            fast >= std::fs::metadata(s.txids_path()).unwrap().len(),
+            "top-level files (txids.dat) must be counted: fast={fast}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compaction_geometry_options_are_applied_to_every_family() {
+        let _guard = serial();
+        let dir = tmp("geometry");
+        let opts = StoreOptions {
+            level0_trigger: 6,
+            level_multiplier: 12.0,
+            target_file_size: 128 * 1024 * 1024,
+            ..StoreOptions::default()
+        };
+        {
+            let _s = Store::open_with(&dir, opts).unwrap();
+        }
+        let mut best: Option<(std::time::SystemTime, std::path::PathBuf)> = None;
+        for e in std::fs::read_dir(&dir).unwrap().flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if name.starts_with("OPTIONS-") {
+                let t = e.metadata().and_then(|m| m.modified()).ok();
+                if let Some(t) = t {
+                    if best.as_ref().is_none_or(|(bt, _)| t >= *bt) {
+                        best = Some((t, e.path()));
+                    }
+                }
+            }
+        }
+        let txt = std::fs::read_to_string(best.expect("OPTIONS file").1).unwrap();
+        assert!(
+            txt.matches("level0_file_num_compaction_trigger=6").count() >= CF_NAMES.len(),
+            "trigger not applied to every CF"
+        );
+        assert!(
+            txt.matches("max_bytes_for_level_multiplier=12.000000")
+                .count()
+                >= CF_NAMES.len(),
+            "multiplier not applied to every CF"
+        );
+        assert!(
+            txt.matches("target_file_size_base=134217728").count() >= CF_NAMES.len(),
+            "target file size not applied to every CF"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

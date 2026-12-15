@@ -295,7 +295,7 @@ pub(crate) fn cmd_doctor(cfg: &Config, chain: Chain) -> R<()> {
                     }
                     Err(e) => problems.push(format!("db identity: {e}")),
                 }
-                println!("db size: {} bytes", store.disk_usage_bytes());
+                println!("db size: {} bytes", store.disk_usage_fast_bytes());
             }
             Err(e) => {
                 let msg = e.to_string();
@@ -1071,7 +1071,7 @@ pub(crate) fn cmd_status(cfg: &Config, chain: Chain, as_json: bool) -> R<()> {
         "state": "STOPPED",
         "indexed_height": tip.as_ref().map(|t| t.height).unwrap_or(0),
         "txnum": tip.as_ref().map(|t| t.txnum).unwrap_or(0),
-        "db_bytes": store.disk_usage_bytes(),
+        "db_bytes": store.disk_usage_fast_bytes(),
         "disk_free_bytes": el_chain::disk_free_bytes(&cfg.data_dir(chain)).unwrap_or(0),
         "data_dir": cfg.data_dir(chain).display().to_string(),
         "onion": tor::read_hostname(&cfg.tor_dir(chain)).unwrap_or_default(),
@@ -1385,8 +1385,19 @@ pub(crate) fn cmd_import(
 }
 
 pub(crate) fn http_get(addr: &str, path: &str) -> R<String> {
-    let mut stream = TcpStream::connect(addr)?;
+    use std::net::ToSocketAddrs;
+    let sock = addr.parse::<std::net::SocketAddr>().or_else(|_| {
+        addr.to_socket_addrs()
+            .ok()
+            .and_then(|mut it| it.next())
+            .ok_or(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "bad address",
+            ))
+    })?;
+    let mut stream = TcpStream::connect_timeout(&sock, Duration::from_secs(2))?;
     stream.set_read_timeout(Some(Duration::from_secs(3)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(3)))?;
     let req = format!("GET {path} HTTP/1.0\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
     stream.write_all(req.as_bytes())?;
     let mut resp = Vec::new();

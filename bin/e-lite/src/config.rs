@@ -274,12 +274,14 @@ pub struct IndexCfg {
     /// `bytes_per_sync` for SST and WAL files in MiB (0 = 1 MiB).
     #[serde(default)]
     pub bytes_per_sync_mib: u64,
-    /// L0 files that trigger a compaction (2..64). Higher batches more files
-    /// into one job: less write amplification, more space amplification.
+    /// L0 files that trigger a compaction (2..16). Higher batches more files
+    /// into one job: fewer L0->base compactions, more space amplification.
     #[serde(default)]
     pub level0_trigger: i32,
-    /// `max_bytes_for_level_multiplier` (2..50). Higher means fewer levels and
-    /// fewer rewrites at the same total size.
+    /// `max_bytes_for_level_multiplier` (2..50, default 10). With leveled
+    /// compaction each level merges roughly `m` bytes from the next one, so a
+    /// higher value does NOT reduce writes; changing it on an existing index
+    /// also triggers a re-levelling storm. Benchmark before touching it.
     #[serde(default)]
     pub level_multiplier: f64,
     /// `target_file_size_base` in MiB (0 = 256 MiB).
@@ -1348,16 +1350,21 @@ impl Config {
         if self.index.cache_mib != 0 && self.index.cache_mib < 8 {
             return Err("[index] cache_mib must be 0 (auto) or >= 8".to_string());
         }
-        if self.index.level0_trigger != 0 && !(2..=64).contains(&self.index.level0_trigger) {
-            return Err("[index] level0_trigger must be 0 (4) or 2..64".to_string());
+        // RocksDB raises level0_slowdown/stop_writes_trigger to the compaction
+        // trigger when it is higher, so a large value silently disables the
+        // write protection; keep it at or below the 20-file slowdown.
+        if self.index.level0_trigger != 0 && !(2..=16).contains(&self.index.level0_trigger) {
+            return Err("[index] level0_trigger must be 0 (4) or 2..16".to_string());
         }
         if self.index.level_multiplier != 0.0
             && !(2.0..=50.0).contains(&self.index.level_multiplier)
         {
             return Err("[index] level_multiplier must be 0 (10) or 2..50".to_string());
         }
-        if self.index.target_file_size_mib != 0 && self.index.target_file_size_mib < 16 {
-            return Err("[index] target_file_size_mib must be 0 (256) or >= 16".to_string());
+        if self.index.target_file_size_mib != 0
+            && !(16..=2048).contains(&self.index.target_file_size_mib)
+        {
+            return Err("[index] target_file_size_mib must be 0 (256) or 16..2048".to_string());
         }
         if !matches!(self.index.compression.as_str(), "lz4" | "zstd") {
             return Err("[index] compression must be lz4 or zstd".to_string());
@@ -2006,6 +2013,32 @@ mod tests {
         std::fs::write(&path, "[index]\nnot_a_real_key = 1\n").unwrap();
         assert!(Config::load(Some(path.to_str().unwrap())).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compaction_geometry_bounds_are_validated() {
+        let mut c = Config::default();
+        c.index.level0_trigger = 17;
+        assert!(c.validate().unwrap_err().contains("level0_trigger"));
+        let mut c = Config::default();
+        c.index.target_file_size_mib = 4096;
+        assert!(c.validate().unwrap_err().contains("target_file_size_mib"));
+        let mut c = Config::default();
+        c.index.target_file_size_mib = 15;
+        assert!(c.validate().is_err());
+
+        let cfg = Config::load_with_overrides(
+            None,
+            &[
+                "index.level0_trigger=6".to_string(),
+                "index.level_multiplier=12".to_string(),
+                "index.target_file_size_mib=128".to_string(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(cfg.index.level0_trigger, 6);
+        assert_eq!(cfg.index.level_multiplier, 12.0);
+        assert_eq!(cfg.index.target_file_size_mib, 128);
     }
 
     #[test]

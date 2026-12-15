@@ -173,10 +173,19 @@ elite_start() {
   E2E_PIDS+=("$ELITE")
 }
 
-# SIGTERM `pid` and require a clean exit.
+# SIGTERM `pid` and require a clean exit within a bounded time. A node that
+# hangs on shutdown (AUD-204) used to hang the whole suite in `wait`; now it
+# fails with the log instead. ELITE_STOP_TIMEOUT overrides the 45 s limit.
 elite_stop() {
-  local pid=$1 log=${2:-} rc
+  local pid=$1 log=${2:-} rc waited=0 limit=${ELITE_STOP_TIMEOUT:-45}
   kill -TERM "$pid"
+  while kill -0 "$pid" 2>/dev/null; do
+    if [ "$waited" -ge "$limit" ]; then
+      fail "e-lite did not exit within ${limit}s of SIGTERM" "$log"
+    fi
+    sleep 1
+    waited=$((waited + 1))
+  done
   set +e
   wait "$pid"
   rc=$?

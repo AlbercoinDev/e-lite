@@ -10,7 +10,7 @@ use el_model::Chain;
 use el_rpc::CoreClient;
 use serde_json::json;
 use std::fs::{self, OpenOptions};
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -72,6 +72,7 @@ pub struct CoreSupervisor {
     pid_file: PathBuf,
     child: Option<Child>,
     owned_pid: Option<u32>,
+    owned_token: Option<u64>,
     last_start: Option<Instant>,
     backoff: u64,
     last_error: Option<String>,
@@ -100,6 +101,7 @@ impl CoreSupervisor {
             pid_file: cfg.pid_file(chain),
             child: None,
             owned_pid: None,
+            owned_token: None,
             last_start: None,
             backoff: 1,
             last_error: None,
@@ -123,17 +125,21 @@ impl CoreSupervisor {
         }
 
         // Reap a child that exited.
-        if let Some(child) = self.child.as_mut() {
-            match child.try_wait() {
+        if self.child.is_some() {
+            let (polled, child_pid) = {
+                let child = self.child.as_mut().expect("checked above");
+                (child.try_wait(), child.id())
+            };
+            match polled {
                 Ok(None) => return Ok(CoreStartOutcome::AlreadyRunning),
                 Ok(Some(status)) => {
-                    eprintln!(
-                        "[e-lite] Core (pid {}) exited with {status}",
-                        self.owned_pid.unwrap_or(0)
-                    );
+                    let pid = self.owned_pid.unwrap_or(child_pid);
+                    let token = self.owned_token;
+                    eprintln!("[e-lite] Core (pid {pid}) exited with {status}");
                     self.child = None;
                     self.owned_pid = None;
-                    let _ = fs::remove_file(&self.pid_file);
+                    self.owned_token = None;
+                    remove_pid_file_if_matches(&self.pid_file, pid, token);
                 }
                 Err(e) => {
                     self.last_error = Some(format!("cannot poll Core child: {e}"));
@@ -142,22 +148,31 @@ impl CoreSupervisor {
         }
 
         // Adopt a child left behind by a previous e-lite run.
-        if self.owned_pid.is_none() {
-            if let Some((pid, token)) = read_pid_entry(&self.pid_file) {
-                if process_alive(pid)
-                    && process_is_bitcoind(pid)
-                    && process_matches_datadir(pid, &self.datadir)
-                    && token.map(|t| t == process_start_token(pid)).unwrap_or(true)
-                {
-                    self.owned_pid = Some(pid);
-                    eprintln!(
-                        "[e-lite] adopted Core pid {pid} from {}",
-                        self.pid_file.display()
-                    );
-                    apply_io_priority(pid, self.io_priority);
-                    return Ok(CoreStartOutcome::Adopted);
+        if self.owned_pid.is_none() && self.child.is_none() {
+            if let Some(entry @ (pid, token)) = read_pid_entry(&self.pid_file) {
+                match validate_pid_entry(entry, |p| check_process(p, &self.datadir)) {
+                    PidValidation::Adopt { start_token } => {
+                        self.owned_pid = Some(pid);
+                        self.owned_token = start_token.or(token);
+                        eprintln!(
+                            "[e-lite] adopted Core pid {pid} from {}",
+                            self.pid_file.display()
+                        );
+                        apply_io_priority(pid, self.io_priority);
+                        return Ok(CoreStartOutcome::Adopted);
+                    }
+                    PidValidation::Keep => {
+                        eprintln!(
+                            "[e-lite] WARNING: Core pid {pid} in {} matches our datadir but its \
+                             identity cannot be verified; leaving the pid file and not starting \
+                             another Core",
+                            self.pid_file.display()
+                        );
+                    }
+                    PidValidation::Remove => {
+                        remove_pid_file_if_matches(&self.pid_file, pid, token);
+                    }
                 }
-                let _ = fs::remove_file(&self.pid_file);
             }
         }
 
@@ -174,6 +189,38 @@ impl CoreSupervisor {
             return Ok(CoreStartOutcome::AlreadyRunning);
         }
 
+        // An owned Core that is still alive but whose RPC is not ready must
+        // never be replaced with a second bitcoind: Core only allows one
+        // process per datadir and the duplicate would just exit with a lock
+        // error.
+        if self.owned_pid.is_some() && self.child.is_none() {
+            let pid = self.owned_pid.unwrap();
+            let token = self.owned_token;
+            let check = check_process(pid, &self.datadir);
+            match owned_process_state(token, check) {
+                OwnedProcessState::Alive => {
+                    self.note_backoff();
+                    eprintln!(
+                        "[e-lite] Core pid {pid} is running but its RPC is not ready yet; waiting"
+                    );
+                    return Ok(CoreStartOutcome::Backoff);
+                }
+                OwnedProcessState::Unreadable => {
+                    self.note_backoff();
+                    eprintln!(
+                        "[e-lite] WARNING: cannot verify owned Core pid {pid}; waiting instead \
+                         of starting another Core"
+                    );
+                    return Ok(CoreStartOutcome::Backoff);
+                }
+                OwnedProcessState::NotOurs => {
+                    self.owned_pid = None;
+                    self.owned_token = None;
+                    remove_pid_file_if_matches(&self.pid_file, pid, token);
+                }
+            }
+        }
+
         if !self.restart && self.last_start.is_some() {
             return Ok(CoreStartOutcome::Backoff);
         }
@@ -183,15 +230,51 @@ impl CoreSupervisor {
             }
         }
 
+        // Never start a second bitcoind on our datadir, even when the pid file
+        // is missing or stale.
+        let mut foreign: Vec<u32> = bitcoind_pids_for_datadir(&self.datadir)
+            .into_iter()
+            .filter(|&pid| Some(pid) != self.owned_pid)
+            .collect();
+        foreign.sort_unstable();
+        if let Some(&pid) = foreign.first() {
+            match self.manage {
+                CoreManage::Managed => {
+                    return Err(format!(
+                        "Bitcoin Core pid {pid} is already running on {} and was not started by \
+                         e-lite; stop it first or use [core] manage = \"auto\"/\"external\"",
+                        self.datadir.display()
+                    ));
+                }
+                CoreManage::Auto => {
+                    if core.blockchain_info().is_ok() {
+                        return Ok(CoreStartOutcome::AlreadyRunning);
+                    }
+                    self.note_backoff();
+                    eprintln!(
+                        "[e-lite] Core pid {pid} is running on {} but was not started by e-lite \
+                         and its RPC is not ready yet; waiting",
+                        self.datadir.display()
+                    );
+                    return Ok(CoreStartOutcome::Backoff);
+                }
+                CoreManage::External => {}
+            }
+        }
+
         match self.spawn() {
             Ok(()) => Ok(CoreStartOutcome::Started),
             Err(e) => {
                 self.last_error = Some(e.clone());
-                self.last_start = Some(Instant::now());
-                self.backoff = (self.backoff.saturating_mul(2)).clamp(1, 60);
+                self.note_backoff();
                 Err(e)
             }
         }
+    }
+
+    fn note_backoff(&mut self) {
+        self.last_start = Some(Instant::now());
+        self.backoff = (self.backoff.saturating_mul(2)).clamp(1, 60);
     }
 
     fn spawn(&mut self) -> Result<(), String> {
@@ -256,16 +339,31 @@ impl CoreSupervisor {
         // Register the child before touching the filesystem. If writing the
         // pid file failed here, an untracked Core would keep validating blocks
         // and e-lite would start a second one on the next attempt.
+        let token = process_start_token(pid);
         self.child = Some(child);
         self.owned_pid = Some(pid);
+        self.owned_token = token;
         self.last_start = Some(Instant::now());
         self.backoff = 1;
         self.last_error = None;
         apply_io_priority(pid, self.io_priority);
-        let token = process_start_token(pid);
-        if let Err(e) = fs::write(&self.pid_file, format!("{pid} {token}")) {
+        let conflict = matches!(
+            read_pid_entry(&self.pid_file),
+            Some((existing_pid, _))
+                if existing_pid != pid
+                    && process_alive(existing_pid)
+                    && !process_is_zombie(existing_pid)
+        );
+        if conflict {
             eprintln!(
-                "[e-lite] WARNING: cannot write Core pid file {}: {e}; Core pid {pid} is still                  tracked and will be stopped on exit",
+                "[e-lite] WARNING: not overwriting Core pid file {}: it names a different live \
+                 process; Core pid {pid} is still tracked and will be stopped on exit",
+                self.pid_file.display()
+            );
+        } else if let Err(e) = write_pid_file_atomic(&self.pid_file, pid, token) {
+            eprintln!(
+                "[e-lite] WARNING: cannot write Core pid file {}: {e}; Core pid {pid} is still \
+                 tracked and will be stopped on exit",
                 self.pid_file.display()
             );
         }
@@ -281,6 +379,10 @@ impl CoreSupervisor {
             eprintln!("[e-lite] leaving Core running (stop_on_exit = false)");
             return;
         }
+        let stop_pid = self
+            .owned_pid
+            .or_else(|| self.child.as_ref().map(|child| child.id()));
+        let stop_token = self.owned_token;
         if let Some(mut child) = self.child.take() {
             let pid = child.id();
             let _ = terminate(pid);
@@ -331,7 +433,10 @@ impl CoreSupervisor {
             eprintln!("[e-lite] Core pid {pid} stopped");
         }
         self.owned_pid = None;
-        let _ = fs::remove_file(&self.pid_file);
+        self.owned_token = None;
+        if let Some(pid) = stop_pid {
+            remove_pid_file_if_matches(&self.pid_file, pid, stop_token);
+        }
         let _ = fs::remove_file(self.pid_file.with_file_name("core-paused-by-e-lite"));
     }
 
@@ -380,56 +485,276 @@ fn rpc_port_from_url(url: &str, default_port: u16) -> u16 {
 const CORE_SHUTDOWN_GRACE: Duration = Duration::from_secs(120);
 
 /// Read `pid` or `pid starttime` from the pid file.
-fn read_pid_entry(path: &std::path::Path) -> Option<(u32, Option<u64>)> {
+fn read_pid_entry(path: &Path) -> Option<(u32, Option<u64>)> {
     let text = fs::read_to_string(path).ok()?;
     let mut parts = text.split_whitespace();
-    let pid = parts.next()?.parse().ok()?;
-    let token = parts.next().and_then(|v| v.parse().ok());
+    let pid: u32 = parts.next()?.parse().ok()?;
+    if pid == 0 {
+        return None;
+    }
+    let token = match parts.next() {
+        Some(raw) => Some(raw.parse::<u64>().ok().filter(|&value| value != 0)?),
+        None => None,
+    };
     Some((pid, token))
 }
 
+/// Remove the pid file only when it still names this exact pid (and token,
+/// when the file records one).
+fn remove_pid_file_if_matches(path: &Path, pid: u32, token: Option<u64>) -> bool {
+    let Some((entry_pid, entry_token)) = read_pid_entry(path) else {
+        return false;
+    };
+    if entry_pid != pid {
+        return false;
+    }
+    if let Some(entry_token) = entry_token {
+        if token != Some(entry_token) {
+            return false;
+        }
+    }
+    match fs::remove_file(path) {
+        Ok(()) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => {
+            eprintln!(
+                "[e-lite] WARNING: cannot remove Core pid file {}: {e}",
+                path.display()
+            );
+            false
+        }
+    }
+}
+
+fn write_pid_file_atomic(path: &Path, pid: u32, token: Option<u64>) -> std::io::Result<()> {
+    let mut tmp = path.as_os_str().to_os_string();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    let content = match token {
+        Some(token) => format!("{pid} {token}"),
+        None => format!("{pid}"),
+    };
+    if let Err(e) = fs::write(&tmp, content) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
 /// Linux process start time (field 22 of `/proc/<pid>/stat`, in clock ticks).
-/// Guards against PID reuse across restarts.
-fn process_start_token(pid: u32) -> u64 {
-    let Ok(raw) = fs::read_to_string(
-        std::path::Path::new("/proc")
-            .join(pid.to_string())
-            .join("stat"),
-    ) else {
-        return 0;
-    };
+/// Guards against PID reuse across restarts. `None` means unreadable/invalid,
+/// never token 0.
+fn process_start_token(pid: u32) -> Option<u64> {
+    let raw = fs::read_to_string(Path::new("/proc").join(pid.to_string()).join("stat")).ok()?;
     // The command name is parenthesised and may contain spaces; split after it.
-    let Some(rest) = raw.rsplit_once(')').map(|(_, r)| r) else {
-        return 0;
-    };
+    let rest = raw.rsplit_once(')').map(|(_, r)| r)?;
     rest.split_whitespace()
-        .nth(19)
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(0)
+        .nth(19)?
+        .parse::<u64>()
+        .ok()
+        .filter(|&value| value != 0)
 }
 
 fn process_alive(pid: u32) -> bool {
-    std::path::Path::new("/proc").join(pid.to_string()).exists()
+    Path::new("/proc").join(pid.to_string()).exists()
+}
+
+fn process_is_zombie(pid: u32) -> bool {
+    let stat = Path::new("/proc").join(pid.to_string()).join("stat");
+    let Ok(raw) = fs::read_to_string(stat) else {
+        return false;
+    };
+    let Some((_, rest)) = raw.rsplit_once(')') else {
+        return false;
+    };
+    rest.split_whitespace().next() == Some("Z")
+}
+
+fn process_comm_is_bitcoind(pid: u32) -> std::io::Result<bool> {
+    let comm = Path::new("/proc").join(pid.to_string()).join("comm");
+    Ok(fs::read_to_string(comm)?.trim().starts_with("bitcoind"))
 }
 
 fn process_is_bitcoind(pid: u32) -> bool {
-    let comm = std::path::Path::new("/proc")
-        .join(pid.to_string())
-        .join("comm");
-    fs::read_to_string(comm)
-        .map(|s| s.trim().starts_with("bitcoind"))
-        .unwrap_or(false)
+    process_comm_is_bitcoind(pid).unwrap_or(false)
 }
 
-fn process_matches_datadir(pid: u32, datadir: &std::path::Path) -> bool {
-    let cmdline = std::path::Path::new("/proc")
-        .join(pid.to_string())
-        .join("cmdline");
+fn normalize_path(path: &Path) -> PathBuf {
+    path.components()
+        .filter(|component| !matches!(component, Component::CurDir))
+        .collect()
+}
+
+fn path_matches_datadir(candidate: &Path, datadir: &Path) -> bool {
+    if candidate == datadir {
+        return true;
+    }
+    match (fs::canonicalize(candidate), fs::canonicalize(datadir)) {
+        (Ok(candidate), Ok(datadir)) => candidate == datadir,
+        _ => normalize_path(candidate) == normalize_path(datadir),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DatadirMatch {
+    Yes,
+    No,
+    Unreadable,
+}
+
+fn process_datadir_match(pid: u32, datadir: &Path) -> DatadirMatch {
+    let cmdline = Path::new("/proc").join(pid.to_string()).join("cmdline");
     let Ok(raw) = fs::read(cmdline) else {
-        return false;
+        return DatadirMatch::Unreadable;
     };
-    let needle = format!("-datadir={}", datadir.display());
-    raw.split(|b| *b == 0).any(|arg| arg == needle.as_bytes())
+    let args: Vec<&[u8]> = raw
+        .split(|b| *b == 0)
+        .filter(|arg| !arg.is_empty())
+        .collect();
+    let mut i = 0;
+    while i < args.len() {
+        let arg = String::from_utf8_lossy(args[i]);
+        if let Some(value) = arg.strip_prefix("-datadir=") {
+            if path_matches_datadir(Path::new(value), datadir) {
+                return DatadirMatch::Yes;
+            }
+        } else if arg == "-datadir" {
+            if let Some(next) = args.get(i + 1) {
+                let value = String::from_utf8_lossy(next);
+                if path_matches_datadir(Path::new(value.as_ref()), datadir) {
+                    return DatadirMatch::Yes;
+                }
+                i += 1;
+            }
+        }
+        i += 1;
+    }
+    DatadirMatch::No
+}
+
+fn process_matches_datadir(pid: u32, datadir: &Path) -> bool {
+    process_datadir_match(pid, datadir) == DatadirMatch::Yes
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PidCheck {
+    Gone,
+    Unreadable,
+    NotBitcoind,
+    OtherDatadir,
+    Bitcoind { start_token: Option<u64> },
+    BitcoindDatadirUnreadable,
+}
+
+fn check_process(pid: u32, datadir: &Path) -> PidCheck {
+    if !process_alive(pid) || process_is_zombie(pid) {
+        return PidCheck::Gone;
+    }
+    match process_comm_is_bitcoind(pid) {
+        Ok(true) => {}
+        Ok(false) => return PidCheck::NotBitcoind,
+        Err(_) => return PidCheck::Unreadable,
+    }
+    match process_datadir_match(pid, datadir) {
+        DatadirMatch::Yes => PidCheck::Bitcoind {
+            start_token: process_start_token(pid),
+        },
+        DatadirMatch::No => PidCheck::OtherDatadir,
+        DatadirMatch::Unreadable => {
+            eprintln!(
+                "[e-lite] WARNING: cannot read cmdline of bitcoind pid {pid}; not assuming it is \
+                 absent"
+            );
+            PidCheck::BitcoindDatadirUnreadable
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PidValidation {
+    Adopt { start_token: Option<u64> },
+    Keep,
+    Remove,
+}
+
+fn validate_pid_entry(
+    entry: (u32, Option<u64>),
+    checks: impl Fn(u32) -> PidCheck,
+) -> PidValidation {
+    let (pid, token) = entry;
+    match checks(pid) {
+        PidCheck::Gone | PidCheck::NotBitcoind | PidCheck::OtherDatadir => PidValidation::Remove,
+        PidCheck::Unreadable | PidCheck::BitcoindDatadirUnreadable => PidValidation::Keep,
+        PidCheck::Bitcoind { start_token } => match token {
+            None => PidValidation::Adopt { start_token },
+            Some(expected) if start_token == Some(expected) => PidValidation::Adopt { start_token },
+            Some(_) => PidValidation::Keep,
+        },
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OwnedProcessState {
+    Alive,
+    NotOurs,
+    Unreadable,
+}
+
+fn owned_process_state(owned_token: Option<u64>, check: PidCheck) -> OwnedProcessState {
+    match check {
+        PidCheck::Bitcoind { start_token } => match (owned_token, start_token) {
+            (Some(expected), Some(actual)) if expected == actual => OwnedProcessState::Alive,
+            (Some(_), Some(_)) => OwnedProcessState::NotOurs,
+            (None, _) => OwnedProcessState::Alive,
+            (Some(_), None) => OwnedProcessState::Unreadable,
+        },
+        PidCheck::Unreadable | PidCheck::BitcoindDatadirUnreadable => OwnedProcessState::Unreadable,
+        PidCheck::Gone | PidCheck::NotBitcoind | PidCheck::OtherDatadir => {
+            OwnedProcessState::NotOurs
+        }
+    }
+}
+
+fn select_bitcoind_pids_for_datadir(
+    own_pid: u32,
+    candidates: impl IntoIterator<Item = u32>,
+    check: impl Fn(u32) -> PidCheck,
+) -> Vec<u32> {
+    let mut pids: Vec<u32> = candidates
+        .into_iter()
+        .filter(|&pid| pid != own_pid)
+        .filter(|&pid| {
+            matches!(
+                check(pid),
+                PidCheck::Bitcoind { .. } | PidCheck::BitcoindDatadirUnreadable
+            )
+        })
+        .collect();
+    pids.sort_unstable();
+    pids.dedup();
+    pids
+}
+
+/// All live bitcoind processes whose command line uses `datadir`. Permission
+/// errors on a bitcoind candidate are fail-closed: it is included so no
+/// second Core is started on the same datadir.
+fn bitcoind_pids_for_datadir(datadir: &Path) -> Vec<u32> {
+    let entries = match fs::read_dir("/proc") {
+        Ok(entries) => entries,
+        Err(e) => {
+            eprintln!("[e-lite] WARNING: cannot scan /proc for Bitcoin Core processes: {e}");
+            return Vec::new();
+        }
+    };
+    let candidates =
+        entries.filter_map(|entry| entry.ok()?.file_name().to_str()?.parse::<u32>().ok());
+    select_bitcoind_pids_for_datadir(std::process::id(), candidates, |pid| {
+        check_process(pid, datadir)
+    })
 }
 
 #[cfg(unix)]
@@ -497,5 +822,231 @@ mod tests {
         assert!(!process_alive(0));
         // The test process is not bitcoind.
         assert!(!process_is_bitcoind(std::process::id()));
+    }
+
+    fn test_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "e-lite-core-supervisor-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn read_pid_entry_rejects_invalid_tokens() {
+        let dir = test_dir("read-entry");
+        let path = dir.join("core-child.pid");
+        fs::write(&path, "42 99\n").unwrap();
+        assert_eq!(read_pid_entry(&path), Some((42, Some(99))));
+        fs::write(&path, "42\n").unwrap();
+        assert_eq!(read_pid_entry(&path), Some((42, None)));
+        for bad in ["0 5", "42 0", "42 nope", "nope 5"] {
+            fs::write(&path, bad).unwrap();
+            assert_eq!(read_pid_entry(&path), None, "{bad}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remove_pid_file_if_matches_checks_pid_and_token() {
+        let dir = test_dir("remove-pid");
+        let path = dir.join("core-child.pid");
+        fs::write(&path, "123 456").unwrap();
+        assert!(!remove_pid_file_if_matches(&path, 124, Some(456)));
+        assert!(path.exists(), "different pid must not remove");
+        assert!(!remove_pid_file_if_matches(&path, 123, Some(457)));
+        assert!(path.exists(), "different token must not remove");
+        assert!(!remove_pid_file_if_matches(&path, 123, None));
+        assert!(path.exists(), "file token must not match an unknown token");
+        assert!(remove_pid_file_if_matches(&path, 123, Some(456)));
+        assert!(!path.exists());
+
+        // A legacy pid file without a token still matches by pid.
+        fs::write(&path, "321").unwrap();
+        assert!(remove_pid_file_if_matches(&path, 321, Some(456)));
+        assert!(!path.exists());
+
+        fs::write(&path, "321").unwrap();
+        assert!(remove_pid_file_if_matches(&path, 321, None));
+        assert!(!path.exists());
+
+        assert!(!remove_pid_file_if_matches(&path, 321, None));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dead_child_pid_mismatch_keeps_other_pid_file() {
+        let dir = test_dir("dead-child");
+        let path = dir.join("core-child.pid");
+        fs::write(&path, "999 5").unwrap();
+        // Reaping a child with pid 123 must not delete a pid file for pid 999.
+        assert!(!remove_pid_file_if_matches(&path, 123, Some(5)));
+        assert_eq!(read_pid_entry(&path), Some((999, Some(5))));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_pid_file_atomic_replaces_and_leaves_no_tmp() {
+        let dir = test_dir("atomic-pid");
+        let path = dir.join("core-child.pid");
+        write_pid_file_atomic(&path, 42, Some(99)).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "42 99");
+        write_pid_file_atomic(&path, 42, None).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "42");
+        let tmp = PathBuf::from(format!("{}.tmp", path.display()));
+        assert!(!tmp.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validate_pid_entry_uses_process_checks() {
+        let entry = (42, Some(7));
+        assert_eq!(
+            validate_pid_entry(entry, |_| PidCheck::Gone),
+            PidValidation::Remove
+        );
+        assert_eq!(
+            validate_pid_entry(entry, |_| PidCheck::NotBitcoind),
+            PidValidation::Remove
+        );
+        assert_eq!(
+            validate_pid_entry(entry, |_| PidCheck::OtherDatadir),
+            PidValidation::Remove
+        );
+        assert_eq!(
+            validate_pid_entry(entry, |_| PidCheck::Unreadable),
+            PidValidation::Keep
+        );
+        assert_eq!(
+            validate_pid_entry(entry, |_| PidCheck::BitcoindDatadirUnreadable),
+            PidValidation::Keep
+        );
+        assert_eq!(
+            validate_pid_entry(entry, |pid| {
+                assert_eq!(pid, 42);
+                PidCheck::Bitcoind {
+                    start_token: Some(7),
+                }
+            }),
+            PidValidation::Adopt {
+                start_token: Some(7)
+            }
+        );
+        assert_eq!(
+            validate_pid_entry((42, None), |_| PidCheck::Bitcoind {
+                start_token: Some(7)
+            }),
+            PidValidation::Adopt {
+                start_token: Some(7)
+            }
+        );
+        assert_eq!(
+            validate_pid_entry(entry, |_| PidCheck::Bitcoind {
+                start_token: Some(8)
+            }),
+            PidValidation::Keep
+        );
+        assert_eq!(
+            validate_pid_entry(entry, |_| PidCheck::Bitcoind { start_token: None }),
+            PidValidation::Keep
+        );
+        assert_eq!(
+            validate_pid_entry((42, None), |_| PidCheck::Bitcoind { start_token: None }),
+            PidValidation::Adopt { start_token: None }
+        );
+    }
+
+    #[test]
+    fn owned_process_state_handles_reuse_and_unreadable() {
+        let alive = PidCheck::Bitcoind {
+            start_token: Some(7),
+        };
+        assert_eq!(
+            owned_process_state(Some(7), alive),
+            OwnedProcessState::Alive
+        );
+        assert_eq!(owned_process_state(None, alive), OwnedProcessState::Alive);
+        assert_eq!(
+            owned_process_state(Some(8), alive),
+            OwnedProcessState::NotOurs
+        );
+        assert_eq!(
+            owned_process_state(
+                Some(7),
+                PidCheck::Bitcoind {
+                    start_token: Some(8)
+                }
+            ),
+            OwnedProcessState::NotOurs
+        );
+        assert_eq!(
+            owned_process_state(Some(7), PidCheck::Bitcoind { start_token: None }),
+            OwnedProcessState::Unreadable
+        );
+        assert_eq!(
+            owned_process_state(Some(7), PidCheck::Unreadable),
+            OwnedProcessState::Unreadable
+        );
+        assert_eq!(
+            owned_process_state(Some(7), PidCheck::BitcoindDatadirUnreadable),
+            OwnedProcessState::Unreadable
+        );
+        assert_eq!(
+            owned_process_state(Some(7), PidCheck::Gone),
+            OwnedProcessState::NotOurs
+        );
+        assert_eq!(
+            owned_process_state(Some(7), PidCheck::OtherDatadir),
+            OwnedProcessState::NotOurs
+        );
+        assert_eq!(
+            owned_process_state(Some(7), PidCheck::NotBitcoind),
+            OwnedProcessState::NotOurs
+        );
+    }
+
+    #[test]
+    fn bitcoind_pids_for_datadir_filters_fake_processes() {
+        let dir = test_dir("scan-proc");
+        let datadir = dir.join("bitcoin");
+        fs::create_dir_all(&datadir).unwrap();
+        let found = select_bitcoind_pids_for_datadir(3, [1, 2, 3, 4, 5, 6, 1], |pid| match pid {
+            1 => PidCheck::Bitcoind {
+                start_token: Some(10),
+            },
+            2 => PidCheck::OtherDatadir,
+            3 => PidCheck::Bitcoind {
+                start_token: Some(10),
+            },
+            4 => PidCheck::BitcoindDatadirUnreadable,
+            5 => PidCheck::NotBitcoind,
+            _ => PidCheck::Gone,
+        });
+        assert_eq!(found, vec![1, 4]);
+        // The real /proc scan must never return our own pid.
+        let real = bitcoind_pids_for_datadir(&datadir);
+        assert!(!real.contains(&std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn datadir_path_matching_canonicalizes() {
+        let dir = test_dir("datadir-path");
+        let datadir = dir.join("bitcoin");
+        fs::create_dir_all(&datadir).unwrap();
+        let with_slash = format!("{}/", datadir.display());
+        assert!(path_matches_datadir(Path::new(&with_slash), &datadir));
+        assert!(path_matches_datadir(
+            &dir.join(".").join("bitcoin"),
+            &datadir
+        ));
+        assert!(!path_matches_datadir(&dir.join("other"), &datadir));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -244,8 +244,7 @@ pub(crate) struct TxMode {
 
 impl Drop for TxMode {
     fn drop(&mut self) {
-        self.shared.closed.store(true, Ordering::Relaxed);
-        self.shared.event.notify();
+        self.stop();
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
@@ -253,6 +252,13 @@ impl Drop for TxMode {
 }
 
 impl TxMode {
+    /// Ask the batcher to stop without joining (AUD-204): idempotent and
+    /// callable from any thread while the resolver is still alive.
+    pub(crate) fn stop(&self) {
+        if !self.shared.closed.swap(true, Ordering::AcqRel) {
+            self.shared.event.notify();
+        }
+    }
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         store: Arc<Store>,
@@ -767,7 +773,7 @@ fn batch_loop(shared: Arc<Shared>) {
     let mut workers = Vec::<std::thread::JoinHandle<()>>::new();
     let mut gather_until = None;
     let mut reassign = Vec::new();
-    while !shared.closed.load(Ordering::Relaxed) {
+    while !shared.closed.load(Ordering::Acquire) {
         let seq = shared.event.sequence();
         shared.active.fetch_add(1, Ordering::SeqCst);
         let (requests, unsent, history, more_history) = {
@@ -843,7 +849,7 @@ fn batch_loop(shared: Arc<Shared>) {
             let Some(mut session) = staged.pop_front() else {
                 break;
             };
-            if shared.closed.load(Ordering::Relaxed) {
+            if shared.closed.load(Ordering::Acquire) {
                 break;
             }
             session.items.retain(|item| match item {
@@ -1519,7 +1525,7 @@ fn local_requeue(shared: &Shared, mut r: Req) {
         .stats
         .tx_local_requeues
         .fetch_add(1, Ordering::Relaxed);
-    if shared.closed.load(Ordering::Relaxed) {
+    if shared.closed.load(Ordering::Acquire) {
         shared.finish(
             (r.t, r.block),
             &r.wait,
@@ -1534,7 +1540,7 @@ fn local_requeue(shared: &Shared, mut r: Req) {
 fn retry_or_fail(shared: &Shared, mut r: Req, key: &str, why: &str) {
     r.attempts += 1;
     r.tried.push(key.to_string());
-    if r.attempts < MAX_TX_ATTEMPTS && !shared.closed.load(Ordering::Relaxed) {
+    if r.attempts < MAX_TX_ATTEMPTS && !shared.closed.load(Ordering::Acquire) {
         shared.requeue(r);
     } else {
         shared.stats.tx_fallback.fetch_add(1, Ordering::Relaxed);

@@ -434,8 +434,12 @@ Hot reload:
 pkill -USR1 -o -f 'e-lite run'   # -o: the watching parent, which passes it on
 ```
 
-Cold fields (`prune_mib`, `block_source`, `reorg_window`, data dir/network)
-require restart. Full details in [`TUNING.md`](TUNING.md).
+Cold fields (`prune_mib`, `block_source`, `reorg_window`, data dir/network,
+and the RocksDB layout knobs `write_buffer_mib`, `write_buffers`,
+`compression`, `level0_trigger`, `level_multiplier`, `target_file_size_mib`,
+`compaction_rate_mib`, `bytes_per_sync_mib`, `compaction_gate`) require a
+restart; changing the compaction geometry on an existing index triggers a
+re-levelling storm. Full details in [`TUNING.md`](TUNING.md).
 
 ## Settling compaction
 
@@ -448,7 +452,8 @@ e-lite compact --network mainnet --allow-mainnet
 ```
 
 It forces a bottommost rewrite of every family with the current options
-(Zstd bottommost, LZ4 above), so old LZ4 files are recompressed and
+(Zstd at the bottommost level, and Zstd or LZ4 above according to
+`index.compression`), so old files are recompressed and
 tombstones are dropped. On testnet4 (2.9 GB, 4 jobs) it took 5-6 minutes and
 reduced the SSTs by 15.7 % with LZ4 and 27.0 % with the bottommost Zstd
 default; on mainnet it is hours and I/O-bound. It needs free space for the

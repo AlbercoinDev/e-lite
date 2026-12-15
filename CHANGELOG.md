@@ -2,11 +2,29 @@
 
 ## Unreleased
 
-- Compaction geometry is configurable: `index.level0_trigger` (default 4),
-  `index.level_multiplier` (default 10) and `index.target_file_size_mib`
-  (default 256). Raising them batches more data per compaction job, which is
-  the only lever that reduces the write amplification of a growing index on
-  a single disk; defaults are unchanged.
+- Clean shutdown (AUD-204): SIGTERM now cancels the rawtx background work
+  (provider probes, Tor governor, per-txid batcher) through
+  `Resolver::stop_background`, the mempool refresh, notification loops, the
+  prepared-block wait and the readers observe the shutdown flag, and the
+  managed Tor is stopped after the node instead of before it. No more
+  multi-minute hang with `tor governor: pause ...` lines after Core and Tor
+  have stopped.
+- Restart robustness (AUD-209, AUD-210): the Core supervisor never starts a
+  second bitcoind on its datadir, keeps the pid file of a live Core it could
+  not verify, writes it atomically and adopts by `/proc` scan; the daemon
+  retries a busy RocksDB `LOCK` for up to 30 s on start instead of exiting.
+- Status and accounting (AUD-211, AUD-212, AUD-213): `/status` and the
+  milestone log use a cheap DB size breakdown (no recursive walk of
+  `rawtx-cache`), the metrics listener handles connections with a timeout and
+  a cap, the block-size estimate is persisted in `meta` with a short warmup,
+  and cgroup reclaimable memory counts `file - shmem`.
+
+- Compaction geometry is configurable: `index.level0_trigger` (default 4,
+  2..16), `index.level_multiplier` (default 10) and `index.target_file_size_mib`
+  (default 256, 16..2048). Changing the geometry of an existing index triggers
+  a re-levelling storm that rewrites gigabytes; a measured mainnet run showed
+  that a higher `level_multiplier` does not lower write amplification. Defaults
+  are unchanged and the knobs are cold (restart to apply).
 
 - New opt-in `index.compaction_gate`: pauses automatic compaction while a
   flush is queued or while Core is downloading, and resumes it when e-lite
@@ -27,7 +45,8 @@
   exactly as before unless a value is set.
 
 - Index size and compaction: the bottommost RocksDB level is now written with
-  Zstd (the upper levels stay on LZ4), levels are sized from the actual data
+  Zstd (the upper levels stay on LZ4 unless `index.compression = "zstd"`),
+  levels are sized from the actual data
   (`level_compaction_dynamic_level_bytes`) and SST files target 256 MiB
   instead of the 64 MiB default. RocksDB reads a database with mixed
   compression, so this is **not** a schema change and an existing index keeps

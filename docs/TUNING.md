@@ -489,12 +489,17 @@ commit/blk in the same phase before changing it back.
 
 ### Compression and level sizing
 
-Every family is written with LZ4; the **bottommost** level is rewritten with
-Zstd, because it holds most of the bytes and is written once. The upper levels
-stay on LZ4 for write throughput. `level_compaction_dynamic_level_bytes` sizes
-the levels from the actual data instead of a fixed fan-out, and
-`target_file_size_base` is 256 MiB (the RocksDB default was 64 MiB), which
-means fewer runs and less compaction overhead at the same data size.
+By default (`index.compression = "lz4"`) every family is written with LZ4 and
+the **bottommost** level with Zstd; `index.compression = "zstd"` puts Zstd on
+every level above it too. Measured on a live mainnet run bound by the disk,
+Zstd on all levels plus `background_jobs = 6` was the only I/O knob that paid
+(~+40-50 % throughput, `docs/benchmarks/mainnet-ibd-io.md`). The bottommost
+level holds most of the bytes and is written once, so Zstd there is the default
+in both cases. `level_compaction_dynamic_level_bytes` sizes the levels from the
+actual data instead of a fixed fan-out, and `target_file_size_base` is 256 MiB
+by default (`index.target_file_size_mib`, 16..2048; the RocksDB default was
+64 MiB). Raising it does not reduce the bytes each compaction rewrites and it
+leaves fewer files per level, so benchmark before changing it.
 
 RocksDB reads a database whose files use different compression, so this is
 **not** a schema change and an existing index keeps working. The space gain

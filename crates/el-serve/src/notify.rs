@@ -50,7 +50,9 @@ pub fn start_mempool(shared: Arc<Shared>) -> std::thread::JoinHandle<()> {
                         Err(_) => break,
                     };
                     candidate
-                        .refresh_with_ids(&ids, &shared.core, &shared.store)
+                        .refresh_with_ids_while(&ids, &shared.core, &shared.store, &|| {
+                            shared.shutdown.load(Ordering::Relaxed)
+                        })
                         .map(|changed| changed.then_some(candidate))
                 }
                 Err(e) => Err(e),
@@ -93,6 +95,9 @@ pub fn start_mempool(shared: Arc<Shared>) -> std::thread::JoinHandle<()> {
                     }
                     last_err = msg;
                 }
+            }
+            if shared.shutdown.load(Ordering::Relaxed) {
+                break;
             }
             if last_fee.elapsed() >= Duration::from_secs(60) {
                 if let Ok(info) = shared.core.network_info() {
@@ -138,6 +143,9 @@ impl OutpointNotifier {
             let rx = Arc::clone(&rx);
             let pending = Arc::clone(&pending);
             std::thread::spawn(move || loop {
+                if shared.shutdown.load(Ordering::Relaxed) {
+                    return;
+                }
                 let job = {
                     let guard = match rx.lock() {
                         Ok(g) => g,
@@ -148,6 +156,9 @@ impl OutpointNotifier {
                 let Ok(job) = job else {
                     return;
                 };
+                if shared.shutdown.load(Ordering::Relaxed) {
+                    continue;
+                }
                 let key = (job.client.id, job.txid, job.vout);
                 if let Ok(mut pending) = pending.lock() {
                     pending.remove(&key);
@@ -273,6 +284,9 @@ pub fn start_notifications(shared: Arc<Shared>) -> std::thread::JoinHandle<()> {
                 continue;
             }
             for client in shared.clients.snapshot() {
+                if shared.shutdown.load(Ordering::Relaxed) {
+                    break;
+                }
                 if !client.alive.load(Ordering::SeqCst) {
                     continue;
                 }
@@ -322,6 +336,9 @@ pub fn start_notifications(shared: Arc<Shared>) -> std::thread::JoinHandle<()> {
                             .map(|(s, o)| (s, o, "blockchain.scriptpubkey.subscribe", reorg)),
                     )
                 {
+                    if shared.shutdown.load(Ordering::Relaxed) {
+                        break;
+                    }
                     if !(force_all || reorg || dirty.contains(&script)) {
                         continue;
                     }
@@ -365,6 +382,9 @@ pub fn start_notifications(shared: Arc<Shared>) -> std::thread::JoinHandle<()> {
                     .map(|s| s.iter().map(|(k, v)| (*k, v.clone())).collect())
                     .unwrap_or_default();
                 for ((txid, vout), sub) in outpoint_subs {
+                    if shared.shutdown.load(Ordering::Relaxed) {
+                        break;
+                    }
                     if !(force_all || reorg || dirty.contains(&sub.script)) {
                         continue;
                     }
@@ -378,6 +398,9 @@ pub fn start_notifications(shared: Arc<Shared>) -> std::thread::JoinHandle<()> {
                     });
                 }
             }
+            if shared.shutdown.load(Ordering::Relaxed) {
+                break;
+            }
             last_height = height;
             last_hash = hash;
             notifier_pause(&shared);
@@ -389,8 +412,103 @@ pub fn start_notifications(shared: Arc<Shared>) -> std::thread::JoinHandle<()> {
 /// does), at most 2 s; then coalesce briefly so a burst of marks is handled
 /// in one pass. Notifications used to wait up to a fixed 2 s.
 pub(crate) fn notifier_pause(shared: &Shared) {
+    if shared.shutdown.load(Ordering::Relaxed) {
+        return;
+    }
     shared.dirty_scripts.wait(Duration::from_secs(2));
-    std::thread::sleep(Duration::from_millis(100));
+    if !shared.shutdown.load(Ordering::Relaxed) {
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 // ------------------------------------------------------------------- transports
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use el_model::Chain;
+    use el_rawtx::RawtxConfig;
+    use el_rpc::CoreConfig;
+    use std::sync::atomic::{AtomicBool, AtomicU8};
+    use std::sync::RwLock;
+
+    #[test]
+    fn notification_threads_exit_promptly_after_shutdown() {
+        let dir = std::env::temp_dir().join(format!(
+            "e-lite-notify-stop-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let store = Arc::new(Store::open(&dir).unwrap());
+        let chain = Chain::Regtest;
+        let identity = NetworkIdentity::new(chain, chain.known_genesis().unwrap());
+        store.init_identity(&identity).unwrap();
+        let core = CoreClient::connect(&CoreConfig {
+            rpc_url: "http://127.0.0.1:1".to_string(),
+            cookie_file: None,
+            core_datadir: None,
+            rpc_user: Some("user".to_string()),
+            rpc_password: Some("pass".to_string()),
+            chain,
+            timeout: Duration::from_millis(200),
+        })
+        .unwrap();
+        let resolver =
+            Arc::new(Resolver::new(Arc::clone(&store), &RawtxConfig::local_only(chain)).unwrap());
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shared = Arc::new(Shared {
+            store,
+            core,
+            resolver,
+            public_servers: Vec::new(),
+            tx_sources: 0,
+            rawtx_path: "tor".to_string(),
+            provider_status: el_model::sync::Mutex::new(Vec::new()),
+            provider_ready: AtomicBool::new(false),
+            tor_ready: AtomicBool::new(false),
+            clearnet_fallback: AtomicBool::new(false),
+            prefetch: Prefetcher::disabled(),
+            mempool: Arc::new(RwLock::new(Mempool::new())),
+            relayfee: el_model::sync::Mutex::new(0.0),
+            fee_estimates: el_model::sync::Mutex::new(std::collections::HashMap::new()),
+            error_log: el_model::sync::Mutex::new(std::collections::HashMap::new()),
+            clients: Arc::new(ClientRegistry::new()),
+            readers: el_chain::ReaderTracker::new(),
+            silent_payments_enabled: false,
+            identity: RwLock::new(identity),
+            headers: HeaderCache::new(),
+            db_bytes: el_model::sync::Mutex::new(DbBytesCache::default()),
+            dirty_scripts: DirtyScripts::new(),
+            data_dir: dir.clone(),
+            core_datadir: dir.clone(),
+            log_file: dir.join("e-lite.log"),
+            listen: "127.0.0.1:0".to_string(),
+            tls_listen: None,
+            onion: el_model::sync::Mutex::new(None),
+            onion_plain_port: 50001,
+            onion_tls_port: 50002,
+            banner_file: None,
+            max_clients: 4,
+            state: AtomicU8::new(state::READY),
+            shutdown: Arc::clone(&shutdown),
+            lock: Arc::new(RwLock::new(())),
+            stats: Stats::default(),
+        });
+        shutdown.store(true, Ordering::Release);
+        let started = Instant::now();
+        let notifications = start_notifications(Arc::clone(&shared));
+        let mempool = start_mempool(Arc::clone(&shared));
+        notifications.join().unwrap();
+        mempool.join().unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "shutdown must stop both threads promptly: {:?}",
+            started.elapsed()
+        );
+        drop(shared);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

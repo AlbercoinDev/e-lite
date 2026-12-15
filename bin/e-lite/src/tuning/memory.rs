@@ -330,6 +330,27 @@ fn cgroup_mount(v2: bool) -> Option<(String, String)> {
     None
 }
 
+/// Page cache the kernel can reclaim under pressure: file-backed pages minus
+/// shared memory (tmpfs cannot be dropped). `inactive_file` alone undercounts
+/// right after a restart: freshly written cache is active/dirty and sits in
+/// `file` but not yet in `inactive_file`, which froze the initial memory plan
+/// at a fraction of the real budget for 10-20 minutes.
+fn cgroup_reclaimable_mib(stat: &str, v2: bool) -> Option<u64> {
+    let file = if v2 {
+        cgroup_stat_from(stat, "file")
+    } else {
+        cgroup_stat_from(stat, "cache").or_else(|| cgroup_stat_from(stat, "total_cache"))
+    };
+    let shmem = cgroup_stat_from(stat, "shmem").unwrap_or(0);
+    let inactive = if v2 {
+        cgroup_stat_from(stat, "inactive_file")
+    } else {
+        cgroup_stat_from(stat, "total_inactive_file")
+            .or_else(|| cgroup_stat_from(stat, "inactive_file"))
+    };
+    file.map(|f| f.saturating_sub(shmem)).or(inactive)
+}
+
 fn read_cg_level(dir: &std::path::Path, v1: bool) -> CgLevel {
     if v1 {
         let limit = read_u64(&dir.join("memory/memory.limit_in_bytes")).and_then(|v| {
@@ -345,7 +366,7 @@ fn read_cg_level(dir: &std::path::Path, v1: bool) -> CgLevel {
             used_mib: read_u64(&dir.join("memory/memory.usage_in_bytes")).map(|v| v / 1024 / 1024),
             reclaimable_mib: std::fs::read_to_string(dir.join("memory/memory.stat"))
                 .ok()
-                .and_then(|t| cgroup_stat_from(&t, "inactive_file")),
+                .and_then(|t| cgroup_reclaimable_mib(&t, false)),
         }
     } else {
         let limit = read_trim(&dir.join("memory.max")).and_then(|raw| {
@@ -360,7 +381,7 @@ fn read_cg_level(dir: &std::path::Path, v1: bool) -> CgLevel {
             used_mib: read_u64(&dir.join("memory.current")).map(|v| v / 1024 / 1024),
             reclaimable_mib: std::fs::read_to_string(dir.join("memory.stat"))
                 .ok()
-                .and_then(|t| cgroup_stat_from(&t, "inactive_file")),
+                .and_then(|t| cgroup_reclaimable_mib(&t, true)),
         }
     }
 }
@@ -1002,5 +1023,18 @@ mod tests {
         assert_eq!(cgroup_stat_from(text, "inactive_file"), Some(1841));
         assert_eq!(cgroup_stat_from(text, "active_file"), Some(3611));
         assert_eq!(cgroup_stat_from(text, "missing"), None);
+    }
+
+    #[test]
+    fn cgroup_reclaimable_counts_file_minus_shmem() {
+        // Freshly written (active) file cache is reclaimable too; `shmem`
+        // (tmpfs) is not. Only inactive_file would undercount it after a
+        // restart.
+        let stat = "anon 1000000\nfile 5368709120\nactive_file 4294967296\ninactive_file 1073741824\nshmem 536870912\n";
+        assert_eq!(cgroup_reclaimable_mib(stat, true), Some(4608));
+        let no_file = "anon 1000000\ninactive_file 734003200\n";
+        assert_eq!(cgroup_reclaimable_mib(no_file, true), Some(700));
+        let v1 = "cache 3221225472\nshmem 209715200\n";
+        assert_eq!(cgroup_reclaimable_mib(v1, false), Some(2872));
     }
 }

@@ -21,7 +21,7 @@
 
 use el_model::sync::Mutex;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Weak};
 use std::time::{Duration, Instant};
 
@@ -170,6 +170,8 @@ pub struct TorGovernor {
     lanes: [LaneStats; LEVELS],
     /// Last periodic `debug:` summary and the counters it printed.
     summary: Mutex<(Instant, GovernorSnapshot)>,
+    /// Set on shutdown: no new streams, waiters wake and return `None`.
+    closed: AtomicBool,
 }
 
 /// How often the governor writes its `debug:` summary while it is in use.
@@ -224,7 +226,24 @@ impl TorGovernor {
             peak: AtomicUsize::new(0),
             lanes: Default::default(),
             summary: Mutex::new((Instant::now(), GovernorSnapshot::default())),
+            closed: AtomicBool::new(false),
         })
+    }
+
+    /// Stop granting streams (AUD-204). Idempotent: current permits are
+    /// released by their own `Drop`, waiters are woken and return `None`.
+    pub fn shutdown(&self) {
+        if self.closed.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let _state = self.capacity.lock().unwrap_or_else(|p| p.into_inner());
+        self.changed.notify_all();
+        drop(_state);
+        self.notify();
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
     }
 
     /// The local Tor refused a stream (its SOCKS listener did not accept or
@@ -232,7 +251,13 @@ impl TorGovernor {
     /// hammering. The backoff doubles per pause up to `MAX_BACKOFF` and is
     /// reset by any success. `reason` goes to the debug log only.
     pub fn pause(&self, reason: &str) {
+        if self.closed.load(Ordering::Acquire) {
+            return;
+        }
         let mut state = self.capacity.lock().unwrap_or_else(|p| p.into_inner());
+        if self.closed.load(Ordering::Acquire) {
+            return;
+        }
         state.backoff = (state.backoff * 2).min(MAX_BACKOFF);
         let hold = state.backoff;
         state.pause_until = Some(Instant::now() + hold);
@@ -252,7 +277,13 @@ impl TorGovernor {
     /// A stream succeeded: Tor is healthy again. Lift the pause at once and
     /// wake every waiter so nobody waits out the rest of a pause.
     pub fn healthy(&self) {
+        if self.closed.load(Ordering::Acquire) {
+            return;
+        }
         let mut state = self.capacity.lock().unwrap_or_else(|p| p.into_inner());
+        if self.closed.load(Ordering::Acquire) {
+            return;
+        }
         state.backoff = BASE_BACKOFF;
         let lifted = state.pause_until.take().is_some();
         drop(state);
@@ -358,8 +389,12 @@ impl TorGovernor {
     }
 
     fn try_acquire_demand(self: &Arc<Self>, lane: Lane, demand: Demand) -> Option<GovernorPermit> {
+        if self.closed.load(Ordering::Acquire) {
+            return None;
+        }
         let mut state = self.capacity.lock().unwrap_or_else(|p| p.into_inner());
-        if state.in_use >= self.capacity_for(lane)
+        if self.closed.load(Ordering::Acquire)
+            || state.in_use >= self.capacity_for(lane)
             || state
                 .pause_until
                 .is_some_and(|until| until > Instant::now())
@@ -428,6 +463,14 @@ impl TorGovernor {
         let mut ticket = None;
         loop {
             let now = Instant::now();
+            if self.closed.load(Ordering::Acquire) {
+                if let Some(id) = ticket {
+                    state.queues[lane_index][demand_index].retain(|&other| other != id);
+                    drop(state);
+                    self.notify();
+                }
+                return None;
+            }
             if now >= deadline || !wanted() {
                 if let Some(id) = ticket {
                     state.queues[lane_index][demand_index].retain(|&other| other != id);
@@ -835,5 +878,42 @@ mod tests {
             "woken by the success, not by the end of the pause: {:?}",
             started.elapsed()
         );
+    }
+
+    #[test]
+    fn shutdown_rejects_new_streams_and_wakes_waiters() {
+        let governor = TorGovernor::new(1);
+        let held = governor.try_acquire(Lane::Wallet).unwrap();
+        let waiter = {
+            let g = Arc::clone(&governor);
+            std::thread::spawn(move || g.acquire(Lane::Wallet, Instant::now() + ms(5000)).is_some())
+        };
+        let start = Instant::now();
+        while governor.snapshot().queued[0] == 0 && start.elapsed() < ms(1000) {
+            std::thread::yield_now();
+        }
+        assert_eq!(governor.snapshot().queued[0], 1);
+        let stopping = Instant::now();
+        governor.shutdown();
+        governor.shutdown();
+        assert!(!waiter.join().unwrap());
+        assert!(
+            stopping.elapsed() < ms(500),
+            "shutdown wakes waiters at once: {:?}",
+            stopping.elapsed()
+        );
+        assert_eq!(governor.snapshot().queued, [0, 0, 0]);
+        assert!(governor.try_acquire(Lane::Wallet).is_none());
+        assert!(governor.try_acquire_block(Lane::Wallet).is_none());
+        assert!(governor
+            .acquire(Lane::Wallet, Instant::now() + ms(100))
+            .is_none());
+        drop(held);
+        assert_eq!(governor.in_use(), 0);
+        let pauses = governor.pauses();
+        governor.pause("test");
+        governor.healthy();
+        assert_eq!(governor.pauses(), pauses);
+        assert!(governor.is_closed());
     }
 }

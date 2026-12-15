@@ -206,7 +206,7 @@ impl Indexer {
         let height = tip.height as u64;
         let txnum = tip.txnum;
         std::thread::spawn(move || {
-            let lite = store.disk_usage_bytes();
+            let lite = store.disk_usage_fast_bytes();
             let core = dir_usage_bytes(&core_datadir);
             let free = el_chain::disk_free_bytes(&data_dir).unwrap_or(0);
             let secs = elapsed.as_secs_f64().max(0.001);

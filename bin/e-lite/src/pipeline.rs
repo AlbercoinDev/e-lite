@@ -376,6 +376,12 @@ impl Indexer {
             tip.height,
             self.cfg.index.reorg_window,
         )?;
+        // Persist the block-size estimate: a restart used to start from the
+        // 1.5 MB default again and mis-size the backlog watermark for minutes.
+        // Optional meta key, no schema change.
+        let avg = self.tunables.avg_block_bytes();
+        self.store
+            .put_meta(&mut batch, "avg_block_bytes", &avg.to_be_bytes())?;
         {
             let _g = self.lock.write().map_err(|_| "lock poisoned")?;
             let commit_started = Instant::now();
@@ -652,7 +658,11 @@ impl Indexer {
         let resolver = self.resolver.clone();
         let store = Arc::clone(&self.store);
         let tunables = Arc::clone(&self.tunables);
+        let shutdown = Arc::clone(&self.shutdown);
         ReaderPool::spawn(workers, window, items, move |i| {
+            if shutdown.load(Ordering::Acquire) {
+                return Err("shutdown requested".into());
+            }
             let read_started = Instant::now();
             let fetched = fetch_block(
                 &core,
@@ -696,6 +706,9 @@ impl Indexer {
         // fresh readers; the timeout only makes the stall loud.
         let wait_deadline = wait_started + Duration::from_secs(10);
         while !pending.contains_key(&index) {
+            if self.shutdown.load(Ordering::SeqCst) {
+                break;
+            }
             let Some(remaining) = wait_deadline.checked_duration_since(Instant::now()) else {
                 crate::debug_log!(
                     "pipeline: 10 s without block {} from the readers; \
@@ -705,7 +718,10 @@ impl Indexer {
                 );
                 break;
             };
-            match pool.recv_timeout(remaining) {
+            // Short slices keep shutdown responsive even when a reader is
+            // still inside an RPC or RocksDB call.
+            let slice = remaining.min(Duration::from_millis(150));
+            match pool.recv_timeout(slice) {
                 Ok((i, item)) => {
                     pending.insert(i, item);
                 }
@@ -908,6 +924,16 @@ impl Indexer {
         supervisor: &mut el_chain::Supervisor,
         last_tick: &mut Instant,
     ) -> R<u64> {
+        if self.shutdown.load(Ordering::SeqCst) {
+            let height = self
+                .store
+                .committed_tip()
+                .ok()
+                .flatten()
+                .map(|t| t.height as u64)
+                .unwrap_or(0);
+            return Ok(height);
+        }
         let (info, mut tip) = match self.preflight()? {
             Preflight::Idle(height) => return Ok(height),
             Preflight::Ready { info, tip } => (info, tip),
@@ -922,6 +948,9 @@ impl Indexer {
         }
         let target = core_tip.min(start.saturating_add(max_blocks.saturating_sub(1)));
         let wanted = target - start + 1;
+        if self.shutdown.load(Ordering::SeqCst) {
+            return Ok(committed_height);
+        }
         let hashes = self.core.block_hashes(start, wanted)?;
         if hashes.is_empty() {
             crate::debug_log!(

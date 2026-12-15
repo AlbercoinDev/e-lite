@@ -473,7 +473,7 @@ pub(crate) fn open_store_with(
             el_store::StoreOptions::default().level_multiplier
         },
         target_file_size: if cfg.index.target_file_size_mib > 0 {
-            cfg.index.target_file_size_mib * 1024 * 1024
+            cfg.index.target_file_size_mib.saturating_mul(1024 * 1024)
         } else {
             el_store::StoreOptions::default().target_file_size
         },
@@ -521,6 +521,57 @@ pub(crate) fn open_store(cfg: &Config, chain: Chain) -> R<Arc<Store>> {
         .map(|n| n.get().clamp(1, 8))
         .unwrap_or(4);
     open_store_with(cfg, chain, tuning::initial_cache_mib(cfg), jobs)
+}
+
+/// Open the store for a daemon start, waiting briefly when another process
+/// still holds the RocksDB lock. After a SIGKILL the previous instance can take
+/// a moment to exit; failing here ended the whole node because an exit code is
+/// final in the supervisor. Only a lock conflict is retried, and only while
+/// the shutdown flag is clear; any other error fails at once. `status`,
+/// `doctor` and `export` keep using `open_store` so they fail fast.
+pub(crate) fn open_store_with_retry(
+    cfg: &Config,
+    chain: Chain,
+    cache_mib: u64,
+    background_jobs: usize,
+) -> R<Arc<Store>> {
+    const MAX_WAIT: Duration = Duration::from_secs(30);
+    let started = Instant::now();
+    let mut delay = Duration::from_millis(500);
+    loop {
+        match open_store_with(cfg, chain, cache_mib, background_jobs) {
+            Ok(store) => return Ok(store),
+            Err(e) => {
+                let lock_busy = e
+                    .downcast_ref::<el_store::StoreError>()
+                    .map(|s| s.is_lock_busy())
+                    .unwrap_or(false);
+                if !lock_busy {
+                    return Err(e);
+                }
+                if started.elapsed() >= MAX_WAIT {
+                    return fail(format!(
+                        "{e}; another e-lite process still holds {} after {}s. \
+                         Stop it and try again",
+                        cfg.data_dir(chain).display(),
+                        started.elapsed().as_secs()
+                    ));
+                }
+                if shutdown_flag().load(Ordering::SeqCst) {
+                    return Err(e);
+                }
+                eprintln!(
+                    "[e-lite] database {} is locked by another process; waiting for the lock \
+                     ({}s elapsed)",
+                    cfg.data_dir(chain).display(),
+                    started.elapsed().as_secs()
+                );
+                let remaining = MAX_WAIT.saturating_sub(started.elapsed());
+                std::thread::sleep(delay.min(remaining).max(Duration::from_millis(100)));
+                delay = (delay * 2).min(Duration::from_secs(5));
+            }
+        }
+    }
 }
 
 pub(crate) fn build_bulk(

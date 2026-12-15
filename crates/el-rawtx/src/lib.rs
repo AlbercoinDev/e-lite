@@ -373,7 +373,7 @@ impl AttemptCtl {
     }
 
     pub fn aborted(&self) -> bool {
-        self.0.aborted.load(Ordering::Relaxed)
+        self.0.aborted.load(Ordering::Acquire)
     }
 
     pub(crate) fn with_health(self, update: bool) -> Self {
@@ -417,7 +417,7 @@ impl AttemptCtl {
     }
 
     pub fn abort(&self) {
-        self.0.aborted.store(true, Ordering::Relaxed);
+        self.0.aborted.store(true, Ordering::Release);
         if let Ok(sockets) = self.0.sockets.lock() {
             for s in sockets.iter() {
                 let _ = s.shutdown(std::net::Shutdown::Both);
@@ -899,7 +899,7 @@ impl DecoyLane {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         loop {
-            if self.closed.load(Ordering::Relaxed) {
+            if self.closed.load(Ordering::Acquire) {
                 return None;
             }
             if let Some(hash) = queue.front().copied() {
@@ -923,12 +923,12 @@ impl DecoyLane {
     fn pause(&self, d: Duration) -> bool {
         let end = Instant::now() + d;
         while Instant::now() < end {
-            if self.closed.load(Ordering::Relaxed) {
+            if self.closed.load(Ordering::Acquire) {
                 return false;
             }
             std::thread::sleep(Duration::from_millis(50).min(end - Instant::now()));
         }
-        !self.closed.load(Ordering::Relaxed)
+        !self.closed.load(Ordering::Acquire)
     }
 }
 
@@ -1076,10 +1076,23 @@ pub struct ResolverState {
     decoy_lane: Arc<DecoyLane>,
 }
 
+impl ResolverState {
+    fn stop_background(&self) {
+        if let Some(Some(worker)) = self.provider_worker.get() {
+            worker.stop();
+        }
+        self.governor.shutdown();
+        if let Some(tx_mode) = &self.tx_mode {
+            tx_mode.stop();
+        }
+        self.decoy_lane.closed.store(true, Ordering::Release);
+        self.decoy_lane.cv.notify_all();
+    }
+}
+
 impl Drop for ResolverState {
     fn drop(&mut self) {
-        self.decoy_lane.closed.store(true, Ordering::Relaxed);
-        self.decoy_lane.cv.notify_all();
+        self.stop_background();
     }
 }
 
@@ -1387,6 +1400,13 @@ impl Resolver {
                 blocks,
             )
         });
+    }
+
+    /// Stop the background rawtx work (provider probes, Tor governor,
+    /// per-txid batcher and decoys) without waiting for the resolver to be
+    /// dropped (AUD-204). Idempotent and safe from any thread.
+    pub fn stop_background(&self) {
+        self.state.stop_background();
     }
 
     pub fn provider_qualification(&self) -> QualificationSnapshot {

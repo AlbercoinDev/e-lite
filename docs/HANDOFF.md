@@ -52,11 +52,10 @@ an actionable message; the index is built from zero.
 - AUD-203 (P1): SIGTERM does not stop `run` while the provider gate retries
   with a pruned Core; reproduced with Tor off; workaround
   `public_servers.require_ready = false`.
-- AUD-204 (P1): SIGTERM during a mainnet bulk catch-up (10 h 38 min, pruned
-  Core, managed Tor, `require_ready = false`) stopped Core and Tor but left
-  the node probing providers and the governor retrying a dead SOCKS proxy for
-  more than two minutes; SIGKILL was needed. Schema v3 keeps this path, so its
-  acceptance must include a SIGTERM check with a pruned Core and Tor stopped.
+- AUD-204 fixed (see `audit/FIXED.md`): SIGTERM now cancels the background
+  resolver work (`Resolver::stop_background`), checks the shutdown flag inside
+  the joined loops and stops the managed Tor last. The SIGTERM e2e check in
+  `elite_stop` now has a 45 s timeout instead of hanging the suite.
 - AUD-198 stays open and diagnosable: `history` is still keyed by the full
   script hash and `doctor history` is now a single point read.
 
