@@ -287,6 +287,19 @@ pub struct IndexCfg {
     /// `target_file_size_base` in MiB (0 = 256 MiB).
     #[serde(default)]
     pub target_file_size_mib: u64,
+    /// `max_bytes_for_level_base` in MiB (0 = 512 MiB). With dynamic level
+    /// bytes this is the reference level size; raising it on a large index
+    /// lets L0 merge straight into the bottom level more often.
+    #[serde(default)]
+    pub max_bytes_for_level_base_mib: u64,
+    /// Compaction strategy: `leveled` (default) or `universal`. Universal has
+    /// lower write amplification and higher space amplification; switching it
+    /// on an existing index re-compacts everything.
+    #[serde(default = "d_compaction_style")]
+    pub compaction_style: String,
+    /// Universal compaction size amplification cap in percent (0 = 200).
+    #[serde(default)]
+    pub universal_max_size_amp_percent: i32,
     /// Serialise the two heavy writers: pause automatic compaction while a
     /// flush is queued or while Core is downloading, and let it run when the
     /// index drains alone. Opt-in; safety valves open the gate when the
@@ -330,6 +343,9 @@ impl Default for IndexCfg {
             level0_trigger: 0,
             level_multiplier: 0.0,
             target_file_size_mib: 0,
+            max_bytes_for_level_base_mib: 0,
+            compaction_style: d_compaction_style(),
+            universal_max_size_amp_percent: 0,
             milestone_blocks: d_milestone_blocks(),
             milestone_seconds: d_milestone_seconds(),
             follow: true,
@@ -873,6 +889,9 @@ fn d_profile() -> String {
 fn d_compression() -> String {
     "lz4".to_string()
 }
+fn d_compaction_style() -> String {
+    "leveled".to_string()
+}
 fn d_milestone_blocks() -> u64 {
     10_000
 }
@@ -1365,6 +1384,26 @@ impl Config {
             && !(16..=2048).contains(&self.index.target_file_size_mib)
         {
             return Err("[index] target_file_size_mib must be 0 (256) or 16..2048".to_string());
+        }
+        if self.index.max_bytes_for_level_base_mib != 0
+            && !(64..=65536).contains(&self.index.max_bytes_for_level_base_mib)
+        {
+            return Err(
+                "[index] max_bytes_for_level_base_mib must be 0 (512) or 64..65536".to_string(),
+            );
+        }
+        if !matches!(
+            self.index.compaction_style.as_str(),
+            "leveled" | "universal"
+        ) {
+            return Err("[index] compaction_style must be leveled or universal".to_string());
+        }
+        if self.index.universal_max_size_amp_percent != 0
+            && !(25..=1000).contains(&self.index.universal_max_size_amp_percent)
+        {
+            return Err(
+                "[index] universal_max_size_amp_percent must be 0 (200) or 25..1000".to_string(),
+            );
         }
         if !matches!(self.index.compression.as_str(), "lz4" | "zstd") {
             return Err("[index] compression must be lz4 or zstd".to_string());
@@ -2027,15 +2066,30 @@ mod tests {
         c.index.target_file_size_mib = 15;
         assert!(c.validate().is_err());
 
+        let mut c = Config::default();
+        c.index.compaction_style = "fifo".to_string();
+        assert!(c.validate().unwrap_err().contains("compaction_style"));
+        let mut c = Config::default();
+        c.index.max_bytes_for_level_base_mib = 32;
+        assert!(c
+            .validate()
+            .unwrap_err()
+            .contains("max_bytes_for_level_base_mib"));
         let cfg = Config::load_with_overrides(
             None,
             &[
                 "index.level0_trigger=6".to_string(),
                 "index.level_multiplier=12".to_string(),
                 "index.target_file_size_mib=128".to_string(),
+                "index.max_bytes_for_level_base_mib=2048".to_string(),
+                "index.compaction_style=universal".to_string(),
+                "index.universal_max_size_amp_percent=150".to_string(),
             ],
         )
         .unwrap();
+        assert_eq!(cfg.index.max_bytes_for_level_base_mib, 2048);
+        assert_eq!(cfg.index.compaction_style, "universal");
+        assert_eq!(cfg.index.universal_max_size_amp_percent, 150);
         assert_eq!(cfg.index.level0_trigger, 6);
         assert_eq!(cfg.index.level_multiplier, 12.0);
         assert_eq!(cfg.index.target_file_size_mib, 128);

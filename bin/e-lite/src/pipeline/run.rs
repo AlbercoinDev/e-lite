@@ -220,6 +220,10 @@ pub(crate) fn reload_hot(
                 || new.index.level0_trigger != old.index.level0_trigger
                 || new.index.level_multiplier != old.index.level_multiplier
                 || new.index.target_file_size_mib != old.index.target_file_size_mib
+                || new.index.max_bytes_for_level_base_mib != old.index.max_bytes_for_level_base_mib
+                || new.index.compaction_style != old.index.compaction_style
+                || new.index.universal_max_size_amp_percent
+                    != old.index.universal_max_size_amp_percent
                 || new.index.compaction_rate_mib != old.index.compaction_rate_mib
                 || new.index.bytes_per_sync_mib != old.index.bytes_per_sync_mib
                 || new.index.compaction_gate != old.index.compaction_gate

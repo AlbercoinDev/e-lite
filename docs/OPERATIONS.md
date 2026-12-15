@@ -437,7 +437,9 @@ pkill -USR1 -o -f 'e-lite run'   # -o: the watching parent, which passes it on
 Cold fields (`prune_mib`, `block_source`, `reorg_window`, data dir/network,
 and the RocksDB layout knobs `write_buffer_mib`, `write_buffers`,
 `compression`, `level0_trigger`, `level_multiplier`, `target_file_size_mib`,
-`compaction_rate_mib`, `bytes_per_sync_mib`, `compaction_gate`) require a
+`compaction_rate_mib`, `bytes_per_sync_mib`, `compaction_gate`,
+`max_bytes_for_level_base_mib`, `compaction_style`,
+`universal_max_size_amp_percent`) require a
 restart; changing the compaction geometry on an existing index triggers a
 re-levelling storm. Full details in [`TUNING.md`](TUNING.md).
 

@@ -26,6 +26,12 @@
   that a higher `level_multiplier` does not lower write amplification. Defaults
   are unchanged and the knobs are cold (restart to apply).
 
+- More compaction knobs for the write-amplification experiments:
+  `index.max_bytes_for_level_base_mib` (default 512),
+  `index.compaction_style = "leveled"|"universal"` (default leveled) and
+  `index.universal_max_size_amp_percent` (default 200). Cold; changing the
+  style on an existing index re-compacts it.
+
 - New opt-in `index.compaction_gate`: pauses automatic compaction while a
   flush is queued or while Core is downloading, and resumes it when e-lite
   drains alone. Flushes never wait (the ingest path keeps the device) and the

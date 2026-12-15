@@ -121,6 +121,9 @@ ends the command quietly by SIGPIPE (shell status 141). `run`, `serve` and
 | `--set index.level0_trigger=<n>` | `index.level0_trigger` | `0` (4 files) |
 | `--set index.level_multiplier=<f>` | `index.level_multiplier` | `0` (10) |
 | `--set index.target_file_size_mib=<n>` | `index.target_file_size_mib` | `0` (256 MiB) |
+| `--set index.max_bytes_for_level_base_mib=<n>` | `index.max_bytes_for_level_base_mib` | `0` (512 MiB) |
+| `--set index.compaction_style=<leveled\|universal>` | `index.compaction_style` | `leveled` |
+| `--set index.universal_max_size_amp_percent=<n>` | `index.universal_max_size_amp_percent` | `0` (200) |
 | `--set index.commit_interval_ms=<n>` | `index.commit_interval_ms` | `0` (profile; 500..30000) |
 | `--set index.commit_sync=<mode>` | `index.commit_sync` | `auto` (`txids` in bulk, `always` live) |
 | `--set index.prefetch_blocks=<n>` | `index.prefetch_blocks` | `0` (auto; >0 caps the window) |

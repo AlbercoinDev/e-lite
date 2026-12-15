@@ -312,6 +312,11 @@ inflate the `WriteBatch`.
   `WriteBufferManager` still enforces the total. The budget is fixed at
   startup; under critical memory (`MemAvailable < 256 MiB`) it is halved as a
   one-way safety valve, which can force a flush and is logged.
+- `index.compaction_style = "universal"` (with `universal_max_size_amp_percent`)
+  and `index.max_bytes_for_level_base_mib` are the levers for write
+  amplification on a single disk: universal compaction trades space and read
+  amplification for fewer rewrites (RocksDB data, not yet measured on mainnet
+  with e-lite). Both are cold and re-compact an existing index when changed.
 - The write amplification of a growing index is the single biggest cost on a
   slow disk (measured: 25-30 MiB/s written to ingest 1-2 MiB/s of blocks).
   `index.level0_trigger`, `index.level_multiplier` and

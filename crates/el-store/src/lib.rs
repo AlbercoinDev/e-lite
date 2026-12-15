@@ -12,8 +12,9 @@ use el_model::{
 use rocksdb::statistics::{Histogram, StatsLevel, Ticker};
 use rocksdb::{
     BlockBasedOptions, BottommostLevelCompaction, Cache, ColumnFamilyDescriptor, CompactOptions,
-    DBCompressionType, DBIteratorWithThreadMode, Direction, IteratorMode, MergeOperands, Options,
-    ReadOptions, SliceTransform, WriteBatch, WriteBufferManager, WriteOptions, DB,
+    DBCompactionStyle, DBCompressionType, DBIteratorWithThreadMode, Direction, IteratorMode,
+    MergeOperands, Options, ReadOptions, SliceTransform, UniversalCompactOptions, WriteBatch,
+    WriteBufferManager, WriteOptions, DB,
 };
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -382,6 +383,16 @@ impl StoreCompression {
     }
 }
 
+/// Compaction strategy. Leveled is the default; universal is a candidate for
+/// a write-bound single disk (lower write amplification, higher space
+/// amplification). Changing it on an existing database re-compacts everything,
+/// so it is an explicit opt-in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoreCompactionStyle {
+    Leveled,
+    Universal,
+}
+
 /// Tunables for the RocksDB instance. `Store::open` uses conservative
 /// defaults; the daemon can raise them from the config.
 #[derive(Debug, Clone)]
@@ -416,6 +427,15 @@ pub struct StoreOptions {
     pub level_multiplier: f64,
     /// `target_file_size_base` for SST files.
     pub target_file_size: u64,
+    /// `max_bytes_for_level_base` for the leveled layout.
+    pub max_bytes_for_level_base: u64,
+    /// Compaction strategy.
+    pub compaction_style: StoreCompactionStyle,
+    /// Universal compaction: size ratio between sorted runs.
+    pub universal_size_ratio: i32,
+    /// Universal compaction: max size amplification percentage (100 = 2x the
+    /// newest run; the RocksDB default is 200).
+    pub universal_max_size_amplification_percent: i32,
     /// Paths skipped by `disk_usage_bytes` (Core datadir, logs, snapshots).
     pub exclude_paths: Vec<PathBuf>,
 }
@@ -438,6 +458,10 @@ impl Default for StoreOptions {
             level0_trigger: 4,
             level_multiplier: 10.0,
             target_file_size: TARGET_FILE_SIZE_BASE,
+            max_bytes_for_level_base: 512 * 1024 * 1024,
+            compaction_style: StoreCompactionStyle::Leveled,
+            universal_size_ratio: 1,
+            universal_max_size_amplification_percent: 200,
             exclude_paths: Vec::new(),
         }
     }
@@ -699,6 +723,18 @@ impl Store {
         opts.set_target_file_size_base(store_opts.target_file_size.max(1024 * 1024));
         opts.set_level_zero_file_num_compaction_trigger(store_opts.level0_trigger.clamp(2, 64));
         opts.set_max_bytes_for_level_multiplier(store_opts.level_multiplier.clamp(2.0, 50.0));
+        opts.set_compaction_style(match store_opts.compaction_style {
+            StoreCompactionStyle::Leveled => DBCompactionStyle::Level,
+            StoreCompactionStyle::Universal => DBCompactionStyle::Universal,
+        });
+        let mut uco = UniversalCompactOptions::default();
+        uco.set_size_ratio(store_opts.universal_size_ratio.clamp(1, 16));
+        uco.set_max_size_amplification_percent(
+            store_opts
+                .universal_max_size_amplification_percent
+                .clamp(25, 1000),
+        );
+        opts.set_universal_compaction_options(&uco);
         let max_buffers = store_opts.max_write_buffer_number.clamp(1, 6);
         let per_cf_write = per_cf_write_buffer_bytes(
             store_opts.write_buffer_total_bytes,
@@ -755,6 +791,11 @@ impl Store {
                 .set_level_zero_file_num_compaction_trigger(store_opts.level0_trigger.clamp(2, 64));
             cf_opts
                 .set_max_bytes_for_level_multiplier(store_opts.level_multiplier.clamp(2.0, 50.0));
+            cf_opts.set_compaction_style(match store_opts.compaction_style {
+                StoreCompactionStyle::Leveled => DBCompactionStyle::Level,
+                StoreCompactionStyle::Universal => DBCompactionStyle::Universal,
+            });
+            cf_opts.set_universal_compaction_options(&uco);
             cf_opts.set_write_buffer_size(weighted_write_buffer(
                 store_opts.write_buffer_total_bytes,
                 name,
@@ -768,7 +809,9 @@ impl Store {
             // are computed from (and the point up to which L0 merges into the
             // bottom level), not a level-1 target.
             cf_opts.set_compaction_readahead_size(2 * 1024 * 1024);
-            cf_opts.set_max_bytes_for_level_base(512 * 1024 * 1024);
+            cf_opts.set_max_bytes_for_level_base(
+                store_opts.max_bytes_for_level_base.max(16 * 1024 * 1024),
+            );
             let mut table = BlockBasedOptions::default();
             table.set_block_cache(&cache);
             table.set_bloom_filter(10.0, true);
@@ -2749,6 +2792,7 @@ mod tests {
             level0_trigger: 6,
             level_multiplier: 12.0,
             target_file_size: 128 * 1024 * 1024,
+            max_bytes_for_level_base: 1024 * 1024 * 1024,
             ..StoreOptions::default()
         };
         {
@@ -2780,6 +2824,48 @@ mod tests {
         assert!(
             txt.matches("target_file_size_base=134217728").count() >= CF_NAMES.len(),
             "target file size not applied to every CF"
+        );
+        assert!(
+            txt.matches("max_bytes_for_level_base=1073741824").count() >= CF_NAMES.len(),
+            "level base not applied to every CF"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn universal_compaction_style_is_applied() {
+        let _guard = serial();
+        let dir = tmp("universal");
+        let opts = StoreOptions {
+            compaction_style: StoreCompactionStyle::Universal,
+            universal_max_size_amplification_percent: 150,
+            ..StoreOptions::default()
+        };
+        {
+            let _s = Store::open_with(&dir, opts).unwrap();
+        }
+        let mut best = None;
+        for e in std::fs::read_dir(&dir).unwrap().flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if name.starts_with("OPTIONS-") {
+                let t = e.metadata().and_then(|m| m.modified()).ok();
+                if let Some(t) = t {
+                    if best.as_ref().is_none_or(|(bt, _)| t >= *bt) {
+                        best = Some((t, e.path()));
+                    }
+                }
+            }
+        }
+        let txt = std::fs::read_to_string(best.expect("OPTIONS file").1).unwrap();
+        assert!(
+            txt.matches("compaction_style=kCompactionStyleUniversal")
+                .count()
+                >= CF_NAMES.len(),
+            "universal style not applied to every CF"
+        );
+        assert!(
+            txt.contains("max_size_amplification_percent=150"),
+            "universal size amplification not applied"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

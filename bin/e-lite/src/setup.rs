@@ -462,6 +462,24 @@ pub(crate) fn open_store_with(
             el_store::StoreCompression::Lz4
         },
         compaction_rate_bytes_per_sec: cfg.index.compaction_rate_mib * 1024 * 1024,
+        max_bytes_for_level_base: if cfg.index.max_bytes_for_level_base_mib > 0 {
+            cfg.index
+                .max_bytes_for_level_base_mib
+                .saturating_mul(1024 * 1024)
+        } else {
+            el_store::StoreOptions::default().max_bytes_for_level_base
+        },
+        compaction_style: if cfg.index.compaction_style == "universal" {
+            el_store::StoreCompactionStyle::Universal
+        } else {
+            el_store::StoreCompactionStyle::Leveled
+        },
+        universal_size_ratio: el_store::StoreOptions::default().universal_size_ratio,
+        universal_max_size_amplification_percent: if cfg.index.universal_max_size_amp_percent > 0 {
+            cfg.index.universal_max_size_amp_percent
+        } else {
+            el_store::StoreOptions::default().universal_max_size_amplification_percent
+        },
         level0_trigger: if cfg.index.level0_trigger > 0 {
             cfg.index.level0_trigger
         } else {

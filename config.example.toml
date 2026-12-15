@@ -88,6 +88,11 @@ level_multiplier = 0                # max_bytes_for_level_multiplier; 0 = 10. Ch
                                     # reduce write amplification (each level merges ~m bytes
                                     # from the next), so leave it alone unless benchmarked.
 target_file_size_mib = 0            # SST target size; 0 = 256 MiB (16..2048).
+max_bytes_for_level_base_mib = 0    # leveled reference level size; 0 = 512 MiB (64..65536)
+compaction_style = "leveled"        # leveled | universal. universal: lower write
+                                    # amplification, more space/read amplification; switching
+                                    # it on an existing index re-compacts everything.
+universal_max_size_amp_percent = 0  # universal size amplification cap; 0 = 200 (25..1000)
 compaction_gate = false             # pause auto compaction while a flush is queued or
                                     # while Core downloads. Measured NEGATIVE on a saturated
                                     # single disk (see docs/benchmarks/mainnet-ibd-io.md):
