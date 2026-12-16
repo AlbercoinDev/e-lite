@@ -2869,4 +2869,49 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn universal_compaction_writes_reads_and_reopens() {
+        let _guard = serial();
+        let dir = tmp("universal-rw");
+        let script = ScriptHash::from_script(b"\x53");
+        let txid = Hash32::from_hex(&"88".repeat(32)).unwrap();
+        let op = Outpoint { txid, vout: 2 };
+        let val = UtxoValue {
+            value_sat: 777,
+            script_hash: script,
+            creation_txnum: 0,
+        };
+        let opts = StoreOptions {
+            compaction_style: StoreCompactionStyle::Universal,
+            compression: StoreCompression::Zstd,
+            ..StoreOptions::default()
+        };
+        {
+            let s = Store::open_with(&dir, opts.clone()).unwrap();
+            let mut b = Store::batch();
+            put_block_at(&s, &mut b, 0, 0, 1);
+            s.put_utxo(&mut b, &op, &val).unwrap();
+            s.merge_history(&mut b, script, &codec::history_entry(0, 0).unwrap())
+                .unwrap();
+            let tip = IndexedTip {
+                height: 0,
+                block_hash: Hash32([9u8; 32]),
+                schema_version: SCHEMA_VERSION,
+                txnum: 1,
+            };
+            s.commit(b, &tip, &[txid]).unwrap();
+            s.sync_blkinfo(0);
+            s.compact_all().unwrap();
+            // After a compaction, reads and the history merge still work.
+            assert_eq!(s.get_utxo(&op).unwrap().map(|v| v.value_sat), Some(777));
+            assert_eq!(s.history_for_script(script).unwrap().len(), 1);
+        }
+        let s = Store::open_with(&dir, opts).unwrap();
+        s.sync_blkinfo(0);
+        assert_eq!(s.get_utxo(&op).unwrap().map(|v| v.value_sat), Some(777));
+        assert_eq!(s.history_for_script(script).unwrap().len(), 1);
+        assert_eq!(s.committed_tip().unwrap().map(|t| t.height), Some(0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
