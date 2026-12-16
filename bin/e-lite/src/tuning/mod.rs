@@ -209,6 +209,10 @@ pub struct Tunables {
     /// EWMA of the raw serialized block size. The backlog in bytes is
     /// `lag_blocks * avg_block_bytes`; it is the height-independent watermark.
     pub avg_block_bytes: AtomicU64,
+    /// Samples seen by `avg_block_bytes`: the first `AVG_WARMUP` blocks use a
+    /// plain running mean so the estimate is right in seconds, not after the
+    /// 1/1024 EWMA has decayed for ten minutes.
+    avg_block_samples: AtomicU64,
     /// Blocks/s over the last commit cycle, used by the drain-time lag policy.
     recent_blocks_per_sec: AtomicU64,
     /// Full commit groups from the last 60 s: `(started, blocks)`. The height
@@ -486,6 +490,7 @@ impl Tunables {
             tx_per_sec: AtomicU64::new(0),
             blocks_per_sec: AtomicU64::new(0),
             avg_block_bytes: AtomicU64::new(1_500_000),
+            avg_block_samples: AtomicU64::new(0),
             recent_blocks_per_sec: AtomicU64::new(0),
             recent_groups: Mutex::new(VecDeque::with_capacity(128)),
             total_read_us: AtomicU64::new(0),
@@ -796,8 +801,32 @@ impl Tunables {
         ewma(&self.blocks_per_sec, blocks_per_sec);
     }
     pub fn record_block_bytes(&self, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        let sample = bytes as u64;
+        let n = self.avg_block_samples.fetch_add(1, Ordering::Relaxed);
+        if n < AVG_WARMUP {
+            // Running mean over the first samples: the 1.5 MB default and a
+            // 1/1024 EWMA made the backlog wrong for the first ten minutes
+            // after a fresh start.
+            let old = self.avg_block_bytes.load(Ordering::Relaxed);
+            let next = if n == 0 {
+                sample
+            } else {
+                old.saturating_mul(n).saturating_add(sample) / (n + 1)
+            };
+            self.avg_block_bytes.store(next, Ordering::Relaxed);
+        } else {
+            ewma_long(&self.avg_block_bytes, sample);
+        }
+    }
+    /// Seed the average from the persisted `meta` value: the samples counter is
+    /// marked converged so the EWMA continues from the stored estimate.
+    pub fn seed_avg_block_bytes(&self, bytes: u64) {
         if bytes > 0 {
-            ewma_long(&self.avg_block_bytes, bytes as u64);
+            self.avg_block_bytes.store(bytes, Ordering::Relaxed);
+            self.avg_block_samples.store(AVG_WARMUP, Ordering::Relaxed);
         }
     }
     pub fn avg_block_bytes(&self) -> u64 {
@@ -1118,6 +1147,9 @@ fn ewma(slot: &AtomicU64, sample: u64) {
 /// of large blocks and made the byte backlog jump by 3-4x between pause and
 /// resume; 1/1024 spans ~1000 blocks, enough to follow a real size trend
 /// without chasing a burst.
+/// Blocks averaged arithmetically before the long EWMA takes over.
+const AVG_WARMUP: u64 = 128;
+
 fn ewma_long(slot: &AtomicU64, sample: u64) {
     let old = slot.load(Ordering::Relaxed);
     let next = if old == 0 {
@@ -1157,6 +1189,33 @@ fn percentiles_ms(slot: &Mutex<VecDeque<u64>>) -> (u64, u64, u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn avg_block_bytes_warms_up_fast_and_accepts_a_seed() {
+        let t = Tunables::new(&Config::default(), true);
+        // Fresh: the first sample replaces the 1.5 MB default immediately.
+        t.record_block_bytes(900_000);
+        assert_eq!(t.avg_block_bytes(), 900_000);
+        // Warmup is a running mean, not a 1/1024 EWMA.
+        t.record_block_bytes(1_000_000);
+        assert_eq!(t.avg_block_bytes(), 950_000);
+        for _ in 0..200 {
+            t.record_block_bytes(800_000);
+        }
+        // The 126 warmup samples pull the running mean to the new size, and
+        // after warmup the long EWMA keeps it there.
+        assert!(
+            (795_000..=810_000).contains(&t.avg_block_bytes()),
+            "{}",
+            t.avg_block_bytes()
+        );
+        // A seeded value survives and moves with the long EWMA.
+        let t2 = Tunables::new(&Config::default(), true);
+        t2.seed_avg_block_bytes(950_000);
+        assert_eq!(t2.avg_block_bytes(), 950_000);
+        t2.record_block_bytes(950_000);
+        assert_eq!(t2.avg_block_bytes(), 950_000);
+    }
 
     #[test]
     fn profile_parse_and_resolve() {

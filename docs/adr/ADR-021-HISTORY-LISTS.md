@@ -45,9 +45,11 @@ merge operator (concatenation):
 Keys are verified against `txids.dat` on every read, which resolves prefix
 collisions and BIP30 exactly without storing the txid twice.
 
-`utxo` and `utxo_by_script` are unchanged: their key is the exact outpoint and
-the script hash is needed to apply a block. zstd on the bottommost level is
-left for the measured follow-up, not part of this change.
+`utxo` and `utxo_by_script` are unchanged in this v2 decision: their key is the
+exact outpoint and the script hash is needed to apply a block. Schema v3
+(unreleased) keeps the `history` layout but keys `utxo_by_script` by creation
+txnum and drops the coinbase flag (see ADR-014); zstd on the bottommost level is
+the measured follow-up.
 
 Schema version is 2. There is **no migration**: a v1 database, a v1 snapshot
 manifest and a read-only doctor open all refuse with an actionable message.
@@ -73,8 +75,9 @@ A new index is built from zero.
 
 - Fulcrum `src/Storage.h` documents `scripthash_history` as
   `scripthash_raw_bytes (32 bytes) -> ordered 6-byte txNums`; `src/Storage.cpp`
-  appends with `batch.Merge()` and a `ConcatOperator`. Public reports put its
-  index at 102–135 GB on mainnet.
+  appends with `batch.Merge()` and a `ConcatOperator`. Its README reported
+  133 GB in Aug 2023; a 2026 report at ~961k puts it at ~190 GB. e-lite's own
+  measurements are in [`benchmarks/schema-v3.md`](../benchmarks/schema-v3.md).
 - rust-rocksdb 0.24 exposes `set_merge_operator_associative`
   (`src/db_options.rs`), the associative concatenation case.
 - Unit tests: `el-store` merge order/reopen/compaction, digest independent of

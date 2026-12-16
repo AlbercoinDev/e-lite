@@ -3,6 +3,11 @@
 **Updated:** 2026-12-09 (0.1.1-alpha.1.0: schema v2, history lists)
 **Release:** https://github.com/AlbercoinDev/e-lite/releases/tag/v0.1.1-alpha.1.0
 
+**Branch `perf/size-compaction` (unreleased):** settling compaction
+(`e-lite compact`) and schema v3: 5-byte `tx_occurrences` prefix,
+`utxo_by_script` keyed by `script + creation_txnum + vout`, no `coinbase`
+flag, `history` unchanged, BIP30 duplicate-coinbase guard. No migration.
+
 This is the short “where we are”. The invariants live in
 [`AGENTS.md`](../AGENTS.md); the
 current behaviour is the code plus `config.example.toml`. If this file
@@ -24,7 +29,8 @@ an actionable message; the index is built from zero.
   [`adr/ADR-021-HISTORY-LISTS.md`](adr/ADR-021-HISTORY-LISTS.md).
 - `tx_occurrences` is `txid[0..8] + txnum` (13 B), verified against
   `txids.dat` (BIP30 included). Heights come from an in-memory `blkinfo`.
-- `utxo` and `utxo_by_script` are unchanged; zstd bottommost is still open.
+- `utxo` and `utxo_by_script` are unchanged in v2; v3 keys `utxo_by_script` by
+  creation txnum and drops the coinbase flag (see the branch note above).
 - Basic gates run on this host: `cargo fmt --check`, `clippy -D warnings`,
   `cargo test --workspace`, `check-docs.sh`, and the `regtest`, `launch_core`
   and `snapshot` e2e suites, including `regtest` with the release binary.
@@ -34,14 +40,22 @@ an actionable message; the index is built from zero.
   `utxo`+`utxo_by_script` are 2.0 GB of the remaining index, so the ≥35 %
   overall gate is **not met on testnet4**. Mainnet is pending. See
   [`benchmarks/schema-v2-testnet4.md`](benchmarks/schema-v2-testnet4.md).
-- Next levers if the result is kept: the UTXO families now dominate; the
-  32-byte script key in `history` (AUD-130's 16-byte prefix needs the decoy
-  pool) and zstd bottommost.
+- Next levers: the UTXO families now dominate. Branch `perf/size-compaction`
+  (commit `57964ab`) already enables bottommost Zstd, dynamic level bytes and
+  256 MiB SST files; the from-zero measurement is pending. `e-lite compact`
+  forces the bottommost rewrite that applies Zstd to an existing index and
+  drops tombstones (measured: -15.7 % SST with LZ4, -27.0 % with Zstd). The
+  32-byte script key in `history` (AUD-130's 16-byte prefix) stays: the decoy
+  picker, `doctor history` and exact attribution need it.
 - Pending: from-zero size and IBD time on mainnet vs v1, then `recovery`,
   `pruned_ibd`, `multi_instance`, Sparrow and Electrum 1.6/1.7.
 - AUD-203 (P1): SIGTERM does not stop `run` while the provider gate retries
   with a pruned Core; reproduced with Tor off; workaround
   `public_servers.require_ready = false`.
+- AUD-204 fixed (see `audit/FIXED.md`): SIGTERM now cancels the background
+  resolver work (`Resolver::stop_background`), checks the shutdown flag inside
+  the joined loops and stops the managed Tor last. The SIGTERM e2e check in
+  `elite_stop` now has a 45 s timeout instead of hanging the suite.
 - AUD-198 stays open and diagnosable: `history` is still keyed by the full
   script hash and `doctor history` is now a single point read.
 
@@ -163,19 +177,23 @@ only orientation for a new session.
 ## Pending measurements
 
 - Mainnet cold wallet load (Sparrow, cold, new wallet, Tor; pruned Core, LAN)
-  with 29.26.2/29.26.3, comparing `preset = "balanced"` (default) and `"fast"`;
-  decide whether the default preset changes. Use the UTC debug timestamps and
-  follow `conn=` and `wallet block:`. Do not clear a live node's cache to
-  test. The offline A/B (29.26.1 vs 29.26.2, 239 synthetic transactions) is in
+  with 0.1.1-alpha.1.0, comparing `preset = "balanced"` (default) and `"fast"`;
+  decide whether the default preset changes. Testnet4 is measured
+  (defaults 620-709 s, history prefetch 254-267 s, batches and 16 Tor streams
+  do not help, block-only is as fast and sends no txid):
+  [benchmarks/cold-load-pruned-core.md](benchmarks/cold-load-pruned-core.md).
+  Use the UTC debug timestamps and follow `conn=` and `wallet block:`. Do not
+  clear a live node's cache to test. The offline A/B (29.26.1 vs 29.26.2, 239
+  synthetic transactions) is in
   [benchmarks/provider-qualification.md](benchmarks/provider-qualification.md);
   the mainnet A/B remains pending.
 - AUD-198: capture the `doctor history <hash>` output of the 1.3M-row script
   on the owner's node and decide the cause before any repair.
 - AUD-199: decide whether the cheap per-txid path needs witness
   authentication (measurement, cache provenance and migration plan first).
-- AUD-130: schema v2 is implemented on the branch; measure the from-zero
-  index (size after compaction and IBD time) on testnet4/signet/mainnet
-  against v1 before releasing, and keep the >=35 % gate.
+- AUD-130: schema v2 shipped in 0.1.1-alpha.1.0. Testnet4 from-zero measured at
+  −24.0 % overall (history −37.8 %, occurrences −66.5 %), below the ≥35 % gate;
+  signet and mainnet from-zero runs are still pending.
 - AUD-129 cold-scan latency on HDD/SATA (prefix filters landed; mainnet
   latency not measured).
 
@@ -211,6 +229,12 @@ P2/P3: the verified near-term list is in `ROADMAP.md` (no provider penalty
 on a reorg, subscription caps, `privacy.toml` per network, slowloris,
 per-network e2e); open findings with their plan are in `AUDIT.md`
 (AUD-130, 143, 166, 174, 176, 177, 179, 191, 198, 199).
+
+Bulk-ingest performance: [`benchmarks/mainnet-ibd-io.md`](benchmarks/mainnet-ibd-io.md)
+records the 2026-12 mainnet measurements and the ranked changes (AUD-208). The
+short version: the index is I/O-latency bound; serialising Core against e-lite
+buys 14 %, a compaction rate limiter, Zstd on mid levels and overlapping the
+bulk commit are the candidates with headroom.
 
 ## Commands
 

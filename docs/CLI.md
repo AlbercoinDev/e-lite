@@ -27,6 +27,8 @@ index            index the active chain (--no-follow stops at tip)
 serve            serve Electrum from an already indexed database (works offline)
 run              index and serve in one process; waits for Core RPC
 status           print health (HTTP if running, database if stopped)
+compact          rewrite every SST at the bottommost level with Zstd and drop
+                 obsolete versions (stop e-lite first; needs free space)
 core status      show the Core supervisor state and RPC reachability
 core logs        print the last 50 lines of a Core launched by e-lite
 onion show       show the Tor onion address, ports and managed-Tor state
@@ -110,7 +112,18 @@ ends the command quietly by SIGPIPE (shell status 141). `run`, `serve` and
 | `--set index.memory_reserve_mib=<n>` | `index.memory_reserve_mib` | `0` (clamp(effective/8, 2-4 GiB)) |
 | `--set index.memory_fraction=<f>` | `index.memory_fraction` | `0` (0.75 of **effective** RAM) |
 | `--allow-low-memory` | `index.allow_low_memory` | `false` (unsupported; CI/regtest only) |
-| `--set index.background_jobs=<n>` | `index.background_jobs` | `0` (profile, capped by CPUs) |
+| `--set index.background_jobs=<n>` | `index.background_jobs` | `0` (profile, capped by CPUs; an explicit value is not capped) |
+| `--set index.write_buffers=<n>` | `index.write_buffers` | `0` (2 at 2 GiB RAM or less, else 3; max 8) |
+| `--set index.compression=<lz4\|zstd>` | `index.compression` | `lz4` above the bottommost level (always Zstd there) |
+| `--set index.compaction_rate_mib=<n>` | `index.compaction_rate_mib` | `0` (off; auto-tuned flush+compaction limiter) |
+| `--set index.bytes_per_sync_mib=<n>` | `index.bytes_per_sync_mib` | `0` (1 MiB) |
+| `--set index.compaction_gate=true` | `index.compaction_gate` | `false` |
+| `--set index.level0_trigger=<n>` | `index.level0_trigger` | `0` (4 files) |
+| `--set index.level_multiplier=<f>` | `index.level_multiplier` | `0` (10) |
+| `--set index.target_file_size_mib=<n>` | `index.target_file_size_mib` | `0` (256 MiB) |
+| `--set index.max_bytes_for_level_base_mib=<n>` | `index.max_bytes_for_level_base_mib` | `0` (512 MiB) |
+| `--set index.compaction_style=<leveled\|universal>` | `index.compaction_style` | `leveled` |
+| `--set index.universal_max_size_amp_percent=<n>` | `index.universal_max_size_amp_percent` | `0` (200) |
 | `--set index.commit_interval_ms=<n>` | `index.commit_interval_ms` | `0` (profile; 500..30000) |
 | `--set index.commit_sync=<mode>` | `index.commit_sync` | `auto` (`txids` in bulk, `always` live) |
 | `--set index.prefetch_blocks=<n>` | `index.prefetch_blocks` | `0` (auto; >0 caps the window) |

@@ -64,6 +64,10 @@ pub(crate) struct Indexer {
     /// Byte watermark confirmation: a pause/resume must persist before acting.
     pub(crate) high_since: Mutex<Option<Instant>>,
     pub(crate) low_since: Mutex<Option<Instant>>,
+    /// Compaction gate: true while automatic compaction is paused.
+    pub(crate) gate_closed: AtomicBool,
+    pub(crate) gate_close_since: Mutex<Option<Instant>>,
+    pub(crate) gate_open_since: Mutex<Option<Instant>>,
     /// 0 = indexing while Core downloads, 1 = Core paused/e-lite draining.
     pub(crate) phase: AtomicU64,
     pub(crate) phase_state: Mutex<Option<(Instant, u64)>>,
@@ -169,6 +173,9 @@ impl Indexer {
             bulk_full_pause: AtomicBool::new(false),
             high_since: Mutex::new(None),
             low_since: Mutex::new(None),
+            gate_closed: AtomicBool::new(false),
+            gate_close_since: Mutex::new(None),
+            gate_open_since: Mutex::new(None),
             phase: AtomicU64::new(0),
             phase_state: Mutex::new(None),
             last_rocksdb_log: Mutex::new(Instant::now()),
@@ -369,6 +376,12 @@ impl Indexer {
             tip.height,
             self.cfg.index.reorg_window,
         )?;
+        // Persist the block-size estimate: a restart used to start from the
+        // 1.5 MB default again and mis-size the backlog watermark for minutes.
+        // Optional meta key, no schema change.
+        let avg = self.tunables.avg_block_bytes();
+        self.store
+            .put_meta(&mut batch, "avg_block_bytes", &avg.to_be_bytes())?;
         {
             let _g = self.lock.write().map_err(|_| "lock poisoned")?;
             let commit_started = Instant::now();
@@ -607,6 +620,10 @@ impl Indexer {
         self.lag_guard(&info, committed);
         let phase = u64::from(self.lag_paused.load(Ordering::Relaxed));
         self.update_phase(phase, committed);
+        // Phase 0 is overlap (Core downloading and e-lite indexing); phase 1 is
+        // e-lite draining alone. The gate gives the device to the flush and to
+        // Core in overlap and lets compaction run in the drain.
+        self.compaction_gate(&self.store, phase == 0);
         Ok(Preflight::Ready { info, tip })
     }
 
@@ -641,7 +658,11 @@ impl Indexer {
         let resolver = self.resolver.clone();
         let store = Arc::clone(&self.store);
         let tunables = Arc::clone(&self.tunables);
+        let shutdown = Arc::clone(&self.shutdown);
         ReaderPool::spawn(workers, window, items, move |i| {
+            if shutdown.load(Ordering::Acquire) {
+                return Err("shutdown requested".into());
+            }
             let read_started = Instant::now();
             let fetched = fetch_block(
                 &core,
@@ -685,6 +706,9 @@ impl Indexer {
         // fresh readers; the timeout only makes the stall loud.
         let wait_deadline = wait_started + Duration::from_secs(10);
         while !pending.contains_key(&index) {
+            if self.shutdown.load(Ordering::SeqCst) {
+                break;
+            }
             let Some(remaining) = wait_deadline.checked_duration_since(Instant::now()) else {
                 crate::debug_log!(
                     "pipeline: 10 s without block {} from the readers; \
@@ -694,7 +718,10 @@ impl Indexer {
                 );
                 break;
             };
-            match pool.recv_timeout(remaining) {
+            // Short slices keep shutdown responsive even when a reader is
+            // still inside an RPC or RocksDB call.
+            let slice = remaining.min(Duration::from_millis(150));
+            match pool.recv_timeout(slice) {
                 Ok((i, item)) => {
                     pending.insert(i, item);
                 }
@@ -704,6 +731,20 @@ impl Indexer {
         }
         self.tunables.record_wait(wait_started.elapsed());
         pending.remove(&index)
+    }
+
+    /// Re-evaluate the compaction gate between blocks of a long call. A bulk
+    /// call can run for several minutes, and the gate has to react to a flush
+    /// in seconds, not at the next commit boundary: a 512-block call at this
+    /// chain density is 5-7 minutes, which was long enough for L0 to go from 21
+    /// to 72 files with compaction paused.
+    fn live_gate_check(&self, last_check: &mut Instant) {
+        if !self.cfg.index.compaction_gate || last_check.elapsed() < Duration::from_secs(5) {
+            return;
+        }
+        *last_check = Instant::now();
+        let overlap = self.phase.load(Ordering::Relaxed) == 0;
+        self.compaction_gate(&self.store, overlap);
     }
 
     /// Re-evaluate the lag guard between blocks of a long call, from the 1 Hz
@@ -883,6 +924,16 @@ impl Indexer {
         supervisor: &mut el_chain::Supervisor,
         last_tick: &mut Instant,
     ) -> R<u64> {
+        if self.shutdown.load(Ordering::SeqCst) {
+            let height = self
+                .store
+                .committed_tip()
+                .ok()
+                .flatten()
+                .map(|t| t.height as u64)
+                .unwrap_or(0);
+            return Ok(height);
+        }
         let (info, mut tip) = match self.preflight()? {
             Preflight::Idle(height) => return Ok(height),
             Preflight::Ready { info, tip } => (info, tip),
@@ -897,6 +948,9 @@ impl Indexer {
         }
         let target = core_tip.min(start.saturating_add(max_blocks.saturating_sub(1)));
         let wanted = target - start + 1;
+        if self.shutdown.load(Ordering::SeqCst) {
+            return Ok(committed_height);
+        }
         let hashes = self.core.block_hashes(start, wanted)?;
         if hashes.is_empty() {
             crate::debug_log!(
@@ -924,6 +978,7 @@ impl Indexer {
         let mut result: R<()> = Ok(());
         let mut paused_by_disk = false;
         let mut last_lag_check = Instant::now();
+        let mut last_gate_check = Instant::now();
         // Give the supervisor a chance to prune/act even when a 512-block
         // catch-up call is slow; this bounds prune latency independently of
         // the number of blocks processed.
@@ -983,6 +1038,7 @@ impl Indexer {
                     group.last_ms = t0.elapsed().as_millis() as u64;
                     self.tunables.record_apply(t0.elapsed());
                     self.live_lag_check(&info, committed_height, &mut last_lag_check);
+                    self.live_gate_check(&mut last_gate_check);
                 }
                 Err(e) => {
                     result = Err(e.into());

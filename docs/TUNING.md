@@ -312,6 +312,38 @@ inflate the `WriteBatch`.
   `WriteBufferManager` still enforces the total. The budget is fixed at
   startup; under critical memory (`MemAvailable < 256 MiB`) it is halved as a
   one-way safety valve, which can force a flush and is logged.
+- `index.compaction_style = "universal"` (with `universal_max_size_amp_percent`)
+  and `index.max_bytes_for_level_base_mib` are the levers for write
+  amplification on a single disk: universal compaction trades space and read
+  amplification for fewer rewrites (RocksDB data, not yet measured on mainnet
+  with e-lite). Both are cold and re-compact an existing index when changed.
+- The write amplification of a growing index is the single biggest cost on a
+  slow disk (measured: 25-30 MiB/s written to ingest 1-2 MiB/s of blocks).
+  `index.level0_trigger`, `index.level_multiplier` and
+  `index.target_file_size_mib` trade space amplification for fewer, larger
+  compaction jobs; the defaults (4 / 10 / 256 MiB) are unchanged.
+- `index.compaction_gate = true` serialises the two heavy writers. **Measured
+  negative on a saturated single disk** (2026-12-11: 3,181 and 2,875 tx/s vs
+  3,378 without it): with 2 GiB memtables a flush lasts 30-40 s, the gate stays
+  closed, L0 grows to 40-72 files and the I/O is spent on transitions. It is
+  useful on a disk with headroom, not as a default; the details are in
+  [`benchmarks/mainnet-ibd-io.md`](benchmarks/mainnet-ibd-io.md). RocksDB
+  flushes and compactions share one background pool and one device; the gate
+  pauses automatic compaction while a flush is queued or while Core is
+  downloading (the ingest path needs the device) and lets it run when e-lite
+  drains alone. Safety valve: it reopens at L0 40 files or 4 GiB of pending
+  compaction bytes, and a running job is never aborted. Re-enabling through
+  `SetOptions` does not schedule a compaction by itself; the next flush
+  re-triggers scoring, so the gate is never held closed across a flush cycle.
+- On an I/O-bound host the index is limited by the bytes each flush and
+  compaction rewrites, not by the CPU. Three knobs trade one for the other:
+  `index.compaction_rate_mib` (auto-tuned limiter for flush+compaction writes;
+  flushes keep priority, so the ingest path stops waiting seconds for reads),
+  `index.compression = "zstd"` (fewer bytes per rewrite, CPU that bulk ingest
+  leaves idle) and `index.bytes_per_sync_mib` (fewer, larger syncs). The
+  measurements and the reasoning are in
+  [`benchmarks/mainnet-ibd-io.md`](benchmarks/mainnet-ibd-io.md); the defaults
+  are unchanged and each knob is opt-in.
 - `[core] io_priority = 0..7` applies best-effort `ionice` to a Core launched
   or adopted by e-lite. It is a warning, not fatal, when the kernel does not
   support it (NVMe `none`).
@@ -459,6 +491,29 @@ HDD/network at 2), because the old `physical/2` default let
 the debt grow ~70 GiB/h at drain rates. `[index] background_jobs` still
 overrides the plan for A/B; compare the `pending_compaction` trend and
 commit/blk in the same phase before changing it back.
+
+### Compression and level sizing
+
+By default (`index.compression = "lz4"`) every family is written with LZ4 and
+the **bottommost** level with Zstd; `index.compression = "zstd"` puts Zstd on
+every level above it too. Measured on a live mainnet run bound by the disk,
+Zstd on all levels plus `background_jobs = 6` was the only I/O knob that paid
+(~+40-50 % throughput, `docs/benchmarks/mainnet-ibd-io.md`). The bottommost
+level holds most of the bytes and is written once, so Zstd there is the default
+in both cases. `level_compaction_dynamic_level_bytes` sizes the levels from the
+actual data instead of a fixed fan-out, and `target_file_size_base` is 256 MiB
+by default (`index.target_file_size_mib`, 16..2048; the RocksDB default was
+64 MiB). Raising it does not reduce the bytes each compaction rewrites and it
+leaves fewer files per level, so benchmark before changing it.
+
+RocksDB reads a database whose files use different compression, so this is
+**not** a schema change and an existing index keeps working. The space gain
+appears as compactions rewrite old LZ4 files with Zstd; the CPU cost is paid on
+the bottommost compactions, which are the least frequent. An existing index
+does not shrink by itself: stop e-lite and run `e-lite compact` to force the
+bottommost rewrite. Measure it from zero before quoting a size: the v2
+acceptance numbers in `benchmarks/schema-v2-testnet4.md` were measured with the
+previous LZ4-only default.
 
 ### Measured on a real mainnet IBD with defaults (2026-11-08)
 

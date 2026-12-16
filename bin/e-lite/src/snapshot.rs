@@ -110,8 +110,8 @@ fn check_manifest_header(manifest: &Manifest, chain: Chain) -> Result<(), E> {
     }
     if manifest.schema != SCHEMA_VERSION {
         return Err(format!(
-            "snapshot schema v{} but this build requires v{}: schema v2 stores history \
-             as per-script lists and has no migration; export a fresh index or reindex",
+            "snapshot schema v{} but this build requires v{}: there is no migration; export a \
+             fresh index or reindex",
             manifest.schema, SCHEMA_VERSION
         )
         .into());

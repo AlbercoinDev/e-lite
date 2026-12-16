@@ -319,7 +319,11 @@ fn run() -> R<()> {
 
     let (cfg, chain) = if matches!(
         cmd,
-        Command::Cache | Command::Privacy | Command::ExportIdentity | Command::ImportIdentity
+        Command::Cache
+            | Command::Compact
+            | Command::Privacy
+            | Command::ExportIdentity
+            | Command::ImportIdentity
     ) {
         // Maintenance: no Core probe and no database open (a running daemon
         // holds the RocksDB lock).
@@ -364,6 +368,7 @@ fn run() -> R<()> {
         Command::Serve => cmd_serve(&cfg, chain),
         Command::Run => cmd_run(&cfg, chain),
         Command::Status => cmd_status(&cfg, chain, args.json),
+        Command::Compact => cmd_compact(&cfg, chain),
         Command::Core => cmd_core(&cfg, chain, args.subcommand.as_deref()),
         Command::Onion => cmd_onion(
             &cfg,

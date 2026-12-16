@@ -72,7 +72,31 @@ memory_fraction = 0                 # hard ceiling over effective RAM; 0 = 0.75.
                                     # raised: cache+memtables+runtime always fit.
 allow_low_memory = false            # skip the minimum-RAM check (unsupported;
                                     # mainnet needs an 8 GB class machine, others 4 GB)
-background_jobs = 0                 # RocksDB jobs; 0 = plan (ssd/nvme: physical cores, 2..8; hdd: 2; virtual/zfs: 2..4)
+background_jobs = 0                 # RocksDB jobs; 0 = plan (ssd/nvme: physical cores, 2..8; hdd: 2; virtual/zfs: 2..4).
+                                    # An explicit value is used as given, not capped by the CPU count.
+write_buffers = 0                   # memtables per column family; 0 = 2 at 2 GiB RAM or less, else 3
+compression = "lz4"                 # lz4 | zstd above the bottommost level (always Zstd there).
+                                    # zstd rewrites fewer bytes per compaction and spends CPU that
+                                    # bulk ingest leaves idle on an I/O-bound host.
+compaction_rate_mib = 0             # cap flush+compaction writes in MiB/s; 0 = off. The limiter is
+                                    # auto-tuned and flushes keep priority over compactions.
+bytes_per_sync_mib = 0              # SST/WAL bytes_per_sync in MiB; 0 = 1 MiB
+level0_trigger = 0                  # L0 files per compaction; 0 = 4 (2..16). Higher batches
+                                    # more files per job (less L0->base churn, more space).
+level_multiplier = 0                # max_bytes_for_level_multiplier; 0 = 10. Changing it on an
+                                    # existing index triggers a re-level storm; it does NOT
+                                    # reduce write amplification (each level merges ~m bytes
+                                    # from the next), so leave it alone unless benchmarked.
+target_file_size_mib = 0            # SST target size; 0 = 256 MiB (16..2048).
+max_bytes_for_level_base_mib = 0    # leveled reference level size; 0 = 512 MiB (64..65536)
+compaction_style = "leveled"        # leveled | universal. universal: lower write
+                                    # amplification, more space/read amplification; switching
+                                    # it on an existing index re-compacts everything.
+universal_max_size_amp_percent = 0  # universal size amplification cap; 0 = 200 (25..1000)
+compaction_gate = false             # pause auto compaction while a flush is queued or
+                                    # while Core downloads. Measured NEGATIVE on a saturated
+                                    # single disk (see docs/benchmarks/mainnet-ibd-io.md):
+                                    # useful only when the device has headroom.
 # ZFS: e-lite reads the ARC size and warns when it is uncapped; set
 # zfs_arc_max yourself (docs/TUNING.md). e-lite never writes it.
 milestone_blocks = 10000            # progress report every N blocks (0 = off)
@@ -222,7 +246,9 @@ decoy_sessions = "same_round"      # or "background" (one decoy wallet while rea
 sessions_total = 16                # cap (1-32), also limited by privacy.sessions.parallel
 jitter_ms = 50                     # random delay before a session (0-250)
 prefetch_history_blocks = 0        # blocks queued per history response; 0 = auto:
-                                   # block mode prefetches; txid mode only prefetches txids
+                                   # block mode prefetches; txid mode only prefetches txids.
+                                   # A pruned Core measured fastest with path = "block"
+                                   # plus 16 (docs/benchmarks/cold-load-pruned-core.md)
 p2p_blocks_per_peer = 3            # blocks in flight with one P2P peer (1-4)
 tor_streams = 8                    # open Tor streams at once (2-32): every race
                                    # attempt, Electrum session and Esplora-tx request

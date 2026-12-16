@@ -255,9 +255,57 @@ pub struct IndexCfg {
     /// small CI containers can run regtest.
     #[serde(default)]
     pub allow_low_memory: bool,
-    /// RocksDB background jobs. 0 = profile default, capped by CPU count.
+    /// RocksDB background jobs. 0 = profile default, capped by CPU count;
+    /// an explicit value is used as given (the jobs mostly wait on I/O).
     #[serde(default)]
     pub background_jobs: usize,
+    /// Memtables per column family. 0 = auto (2 at 2 GiB RAM or less, else 3).
+    #[serde(default)]
+    pub write_buffers: usize,
+    /// Compression above the bottommost level: `lz4` (default) or `zstd`.
+    /// Zstd rewrites fewer bytes per compaction and costs CPU that bulk
+    /// ingest leaves idle on an I/O-bound host.
+    #[serde(default = "d_compression")]
+    pub compression: String,
+    /// Cap for flush and compaction writes in MiB/s (0 = off). The limiter is
+    /// auto-tuned; flushes keep priority over compactions.
+    #[serde(default)]
+    pub compaction_rate_mib: u64,
+    /// `bytes_per_sync` for SST and WAL files in MiB (0 = 1 MiB).
+    #[serde(default)]
+    pub bytes_per_sync_mib: u64,
+    /// L0 files that trigger a compaction (2..16). Higher batches more files
+    /// into one job: fewer L0->base compactions, more space amplification.
+    #[serde(default)]
+    pub level0_trigger: i32,
+    /// `max_bytes_for_level_multiplier` (2..50, default 10). With leveled
+    /// compaction each level merges roughly `m` bytes from the next one, so a
+    /// higher value does NOT reduce writes; changing it on an existing index
+    /// also triggers a re-levelling storm. Benchmark before touching it.
+    #[serde(default)]
+    pub level_multiplier: f64,
+    /// `target_file_size_base` in MiB (0 = 256 MiB).
+    #[serde(default)]
+    pub target_file_size_mib: u64,
+    /// `max_bytes_for_level_base` in MiB (0 = 512 MiB). With dynamic level
+    /// bytes this is the reference level size; raising it on a large index
+    /// lets L0 merge straight into the bottom level more often.
+    #[serde(default)]
+    pub max_bytes_for_level_base_mib: u64,
+    /// Compaction strategy: `leveled` (default) or `universal`. Universal has
+    /// lower write amplification and higher space amplification; switching it
+    /// on an existing index re-compacts everything.
+    #[serde(default = "d_compaction_style")]
+    pub compaction_style: String,
+    /// Universal compaction size amplification cap in percent (0 = 200).
+    #[serde(default)]
+    pub universal_max_size_amp_percent: i32,
+    /// Serialise the two heavy writers: pause automatic compaction while a
+    /// flush is queued or while Core is downloading, and let it run when the
+    /// index drains alone. Opt-in; safety valves open the gate when the
+    /// compaction debt grows.
+    #[serde(default)]
+    pub compaction_gate: bool,
     /// Log a progress milestone every N blocks. 0 disables block milestones.
     #[serde(default = "d_milestone_blocks")]
     pub milestone_blocks: u64,
@@ -287,6 +335,17 @@ impl Default for IndexCfg {
             memory_fraction: 0.0,
             allow_low_memory: false,
             background_jobs: 0,
+            write_buffers: 0,
+            compression: d_compression(),
+            compaction_rate_mib: 0,
+            bytes_per_sync_mib: 0,
+            compaction_gate: false,
+            level0_trigger: 0,
+            level_multiplier: 0.0,
+            target_file_size_mib: 0,
+            max_bytes_for_level_base_mib: 0,
+            compaction_style: d_compaction_style(),
+            universal_max_size_amp_percent: 0,
             milestone_blocks: d_milestone_blocks(),
             milestone_seconds: d_milestone_seconds(),
             follow: true,
@@ -827,6 +886,12 @@ fn d_batch() -> u32 {
 fn d_profile() -> String {
     "auto".to_string()
 }
+fn d_compression() -> String {
+    "lz4".to_string()
+}
+fn d_compaction_style() -> String {
+    "leveled".to_string()
+}
 fn d_milestone_blocks() -> u64 {
     10_000
 }
@@ -1303,6 +1368,54 @@ impl Config {
         }
         if self.index.cache_mib != 0 && self.index.cache_mib < 8 {
             return Err("[index] cache_mib must be 0 (auto) or >= 8".to_string());
+        }
+        // RocksDB raises level0_slowdown/stop_writes_trigger to the compaction
+        // trigger when it is higher, so a large value silently disables the
+        // write protection; keep it at or below the 20-file slowdown.
+        if self.index.level0_trigger != 0 && !(2..=16).contains(&self.index.level0_trigger) {
+            return Err("[index] level0_trigger must be 0 (4) or 2..16".to_string());
+        }
+        if self.index.level_multiplier != 0.0
+            && !(2.0..=50.0).contains(&self.index.level_multiplier)
+        {
+            return Err("[index] level_multiplier must be 0 (10) or 2..50".to_string());
+        }
+        if self.index.target_file_size_mib != 0
+            && !(16..=2048).contains(&self.index.target_file_size_mib)
+        {
+            return Err("[index] target_file_size_mib must be 0 (256) or 16..2048".to_string());
+        }
+        if self.index.max_bytes_for_level_base_mib != 0
+            && !(64..=65536).contains(&self.index.max_bytes_for_level_base_mib)
+        {
+            return Err(
+                "[index] max_bytes_for_level_base_mib must be 0 (512) or 64..65536".to_string(),
+            );
+        }
+        if !matches!(
+            self.index.compaction_style.as_str(),
+            "leveled" | "universal"
+        ) {
+            return Err("[index] compaction_style must be leveled or universal".to_string());
+        }
+        if self.index.universal_max_size_amp_percent != 0
+            && !(25..=1000).contains(&self.index.universal_max_size_amp_percent)
+        {
+            return Err(
+                "[index] universal_max_size_amp_percent must be 0 (200) or 25..1000".to_string(),
+            );
+        }
+        if !matches!(self.index.compression.as_str(), "lz4" | "zstd") {
+            return Err("[index] compression must be lz4 or zstd".to_string());
+        }
+        if self.index.write_buffers > 8 {
+            return Err("[index] write_buffers must be 0 (auto) or <= 8".to_string());
+        }
+        if self.index.compaction_rate_mib > 100_000 {
+            return Err("[index] compaction_rate_mib is out of range".to_string());
+        }
+        if self.index.bytes_per_sync_mib > 64 {
+            return Err("[index] bytes_per_sync_mib must be 0 (1 MiB) or <= 64".to_string());
         }
         if self.index.write_buffer_mib != 0 && self.index.write_buffer_mib < 16 {
             return Err("[index] write_buffer_mib must be 0 (auto) or >= 16".to_string());
@@ -1939,5 +2052,83 @@ mod tests {
         std::fs::write(&path, "[index]\nnot_a_real_key = 1\n").unwrap();
         assert!(Config::load(Some(path.to_str().unwrap())).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compaction_geometry_bounds_are_validated() {
+        let mut c = Config::default();
+        c.index.level0_trigger = 17;
+        assert!(c.validate().unwrap_err().contains("level0_trigger"));
+        let mut c = Config::default();
+        c.index.target_file_size_mib = 4096;
+        assert!(c.validate().unwrap_err().contains("target_file_size_mib"));
+        let mut c = Config::default();
+        c.index.target_file_size_mib = 15;
+        assert!(c.validate().is_err());
+
+        let mut c = Config::default();
+        c.index.compaction_style = "fifo".to_string();
+        assert!(c.validate().unwrap_err().contains("compaction_style"));
+        let mut c = Config::default();
+        c.index.max_bytes_for_level_base_mib = 32;
+        assert!(c
+            .validate()
+            .unwrap_err()
+            .contains("max_bytes_for_level_base_mib"));
+        let cfg = Config::load_with_overrides(
+            None,
+            &[
+                "index.level0_trigger=6".to_string(),
+                "index.level_multiplier=12".to_string(),
+                "index.target_file_size_mib=128".to_string(),
+                "index.max_bytes_for_level_base_mib=2048".to_string(),
+                "index.compaction_style=universal".to_string(),
+                "index.universal_max_size_amp_percent=150".to_string(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(cfg.index.max_bytes_for_level_base_mib, 2048);
+        assert_eq!(cfg.index.compaction_style, "universal");
+        assert_eq!(cfg.index.universal_max_size_amp_percent, 150);
+        assert_eq!(cfg.index.level0_trigger, 6);
+        assert_eq!(cfg.index.level_multiplier, 12.0);
+        assert_eq!(cfg.index.target_file_size_mib, 128);
+    }
+
+    #[test]
+    fn io_knobs_are_opt_in_and_validated() {
+        let cfg = Config::default();
+        assert_eq!(cfg.index.compression, "lz4");
+        assert_eq!(cfg.index.compaction_rate_mib, 0);
+        assert_eq!(cfg.index.bytes_per_sync_mib, 0);
+        assert_eq!(cfg.index.write_buffers, 0);
+        assert!(cfg.validate().is_ok());
+
+        let cfg = Config::load_with_overrides(
+            None,
+            &[
+                "index.compression=zstd".to_string(),
+                "index.compaction_rate_mib=24".to_string(),
+                "index.bytes_per_sync_mib=8".to_string(),
+                "index.write_buffers=4".to_string(),
+                "index.compaction_gate=true".to_string(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(cfg.index.compression, "zstd");
+        assert_eq!(cfg.index.compaction_rate_mib, 24);
+        assert_eq!(cfg.index.bytes_per_sync_mib, 8);
+        assert_eq!(cfg.index.write_buffers, 4);
+        assert!(cfg.index.compaction_gate);
+
+        let mut bad = Config::default();
+        bad.index.compression = "lz4hc".to_string();
+        let err = bad.validate().unwrap_err();
+        assert!(err.contains("compression"), "{err}");
+
+        let mut bad = Config::default();
+        bad.index.write_buffers = 9;
+        let err = bad.validate().unwrap_err();
+        assert!(err.contains("write_buffers"), "{err}");
     }
 }

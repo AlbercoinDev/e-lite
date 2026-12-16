@@ -11,8 +11,9 @@ use el_model::{
 };
 use rocksdb::statistics::{Histogram, StatsLevel, Ticker};
 use rocksdb::{
-    BlockBasedOptions, Cache, ColumnFamilyDescriptor, DBCompressionType, DBIteratorWithThreadMode,
-    Direction, IteratorMode, MergeOperands, Options, ReadOptions, SliceTransform, WriteBatch,
+    BlockBasedOptions, BottommostLevelCompaction, Cache, ColumnFamilyDescriptor, CompactOptions,
+    DBCompactionStyle, DBCompressionType, DBIteratorWithThreadMode, Direction, IteratorMode,
+    MergeOperands, Options, ReadOptions, SliceTransform, UniversalCompactOptions, WriteBatch,
     WriteBufferManager, WriteOptions, DB,
 };
 use sha2::{Digest, Sha256};
@@ -138,6 +139,43 @@ pub const CF_NAMES: [&str; 7] = [
     "undo",
 ];
 
+/// Flush and compaction pressure, read from RocksDB properties at a commit
+/// boundary. The indexing gate uses it to decide which of the two heavy
+/// writers (flush or compaction) gets the device.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct IoPressure {
+    /// Immutable memtables waiting for a flush, summed across families.
+    pub immutable_memtables: u64,
+    /// Flushes currently running (DB-wide property, read once).
+    pub running_flushes: u64,
+    /// Summed L0 file count across every family.
+    pub level0_files: u64,
+    pub pending_compaction_bytes: u64,
+}
+
+impl IoPressure {
+    /// A flush is in progress or queued: its bytes cannot wait without
+    /// stopping the writers, so compaction should yield.
+    pub fn flush_pending(&self) -> bool {
+        self.immutable_memtables > 0 || self.running_flushes > 0
+    }
+}
+
+/// Layout marker inside `meta`. It catches an index built with a different
+/// width under the same SCHEMA_VERSION (the v3 branch changed the UTXO and
+/// occurrence layouts before release).
+const LAYOUT: &[u8] = b"v3-utxo45-occ10";
+
+/// Largest data file. Bigger files mean fewer runs and less compaction
+/// overhead during a bulk ingest; 256 MiB keeps the level fan-out small
+/// without delaying the first compaction for too long.
+const TARGET_FILE_SIZE_BASE: u64 = 256 * 1024 * 1024;
+
+/// Upper levels stay on LZ4 for write throughput; the bottommost level holds
+/// most of the bytes and is written once, so it uses Zstd. RocksDB reads a
+/// database with mixed compression, so this is not a schema change.
+const BOTTOMMOST_COMPRESSION: DBCompressionType = DBCompressionType::Zstd;
+
 /// Families read by a prefix: the family and the prefix length. They get a
 /// fixed-prefix extractor so the bloom filter answers "this key has no rows in
 /// this SST" without a disk read (AUD-129). `history` is now a point lookup by
@@ -185,15 +223,18 @@ fn history_concat(
 #[derive(Debug, Default)]
 struct BlkInfo {
     bases: Vec<u64>,
+    counts: Vec<u32>,
 }
 
 impl BlkInfo {
-    fn push(&mut self, base: u64) {
+    fn push(&mut self, base: u64, count: u32) {
         self.bases.push(base);
+        self.counts.push(count);
     }
 
     fn truncate(&mut self, heights: usize) {
         self.bases.truncate(heights);
+        self.counts.truncate(heights);
     }
 
     fn locate(&self, txnum: u64) -> Option<(u32, u32)> {
@@ -206,7 +247,7 @@ impl BlkInfo {
         }
         let height = (idx - 1) as u32;
         let pos = txnum.checked_sub(self.bases[idx - 1])?;
-        if pos > u32::MAX as u64 {
+        if pos >= self.counts[idx - 1] as u64 || pos > u32::MAX as u64 {
             return None;
         }
         Some((height, pos as u32))
@@ -257,6 +298,17 @@ impl std::fmt::Display for StoreError {
 }
 
 impl std::error::Error for StoreError {}
+
+impl StoreError {
+    /// RocksDB could not take its lock: another process still holds the
+    /// database (typically a previous instance that was just killed and has
+    /// not finished exiting). The open fails before touching any data, so a
+    /// bounded retry is safe; every other error is final.
+    pub fn is_lock_busy(&self) -> bool {
+        self.0.contains("While lock file")
+            || (self.0.contains("LOCK") && self.0.contains("Resource temporarily unavailable"))
+    }
+}
 
 impl From<String> for StoreError {
     fn from(s: String) -> Self {
@@ -314,6 +366,33 @@ pub struct Store {
     blkinfo: RwLock<BlkInfo>,
 }
 
+/// Compression for the levels above the bottommost one. The bottommost level
+/// always uses Zstd (`BOTTOMMOST_COMPRESSION`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoreCompression {
+    Lz4,
+    Zstd,
+}
+
+impl StoreCompression {
+    fn db_type(self) -> DBCompressionType {
+        match self {
+            StoreCompression::Lz4 => DBCompressionType::Lz4,
+            StoreCompression::Zstd => DBCompressionType::Zstd,
+        }
+    }
+}
+
+/// Compaction strategy. Leveled is the default; universal is a candidate for
+/// a write-bound single disk (lower write amplification, higher space
+/// amplification). Changing it on an existing database re-compacts everything,
+/// so it is an explicit opt-in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoreCompactionStyle {
+    Leveled,
+    Universal,
+}
+
 /// Tunables for the RocksDB instance. `Store::open` uses conservative
 /// defaults; the daemon can raise them from the config.
 #[derive(Debug, Clone)]
@@ -328,6 +407,35 @@ pub struct StoreOptions {
     /// Descriptors kept free for everything that is not RocksDB.
     pub fd_reserve: u64,
     pub background_jobs: i32,
+    /// Compression above the bottommost level. Bulk ingest is bound by the
+    /// bytes each compaction rewrites, and the CPU is idle while it waits, so
+    /// Zstd can be cheaper overall than LZ4 on a slow device.
+    pub compression: StoreCompression,
+    /// Cap for flush and compaction writes, in bytes per second (`0` disables
+    /// it). The limiter is auto-tuned: it starts at this value and adapts.
+    /// Flushes have priority over compactions, so a burst of compaction does
+    /// not turn pipeline reads into multi-second waits.
+    pub compaction_rate_bytes_per_sec: u64,
+    /// `bytes_per_sync` for SST and WAL files.
+    pub bytes_per_sync: u64,
+    /// L0 files that trigger a compaction. A higher value batches more files
+    /// into one job: fewer, larger rewrites and less write amplification, at
+    /// the cost of more space amplification and a longer L0 tail.
+    pub level0_trigger: i32,
+    /// `max_bytes_for_level_multiplier`: how much bigger each level is than
+    /// the previous one. Larger means fewer levels and fewer rewrites.
+    pub level_multiplier: f64,
+    /// `target_file_size_base` for SST files.
+    pub target_file_size: u64,
+    /// `max_bytes_for_level_base` for the leveled layout.
+    pub max_bytes_for_level_base: u64,
+    /// Compaction strategy.
+    pub compaction_style: StoreCompactionStyle,
+    /// Universal compaction: size ratio between sorted runs.
+    pub universal_size_ratio: i32,
+    /// Universal compaction: max size amplification percentage (100 = 2x the
+    /// newest run; the RocksDB default is 200).
+    pub universal_max_size_amplification_percent: i32,
     /// Paths skipped by `disk_usage_bytes` (Core datadir, logs, snapshots).
     pub exclude_paths: Vec<PathBuf>,
 }
@@ -344,6 +452,16 @@ impl Default for StoreOptions {
             max_open_files: 8192,
             fd_reserve: 320,
             background_jobs: 4,
+            compression: StoreCompression::Lz4,
+            compaction_rate_bytes_per_sec: 0,
+            bytes_per_sync: 1024 * 1024,
+            level0_trigger: 4,
+            level_multiplier: 10.0,
+            target_file_size: TARGET_FILE_SIZE_BASE,
+            max_bytes_for_level_base: 512 * 1024 * 1024,
+            compaction_style: StoreCompactionStyle::Leveled,
+            universal_size_ratio: 1,
+            universal_max_size_amplification_percent: 200,
             exclude_paths: Vec::new(),
         }
     }
@@ -500,7 +618,9 @@ fn load_blkinfo(db: &DB) -> Result<BlkInfo> {
         }
         let mut base = [0u8; 8];
         base.copy_from_slice(&v[116..124]);
-        info.push(u64::from_be_bytes(base));
+        let mut count = [0u8; 4];
+        count.copy_from_slice(&v[112..116]);
+        info.push(u64::from_be_bytes(base), u32::from_be_bytes(count));
     }
     Ok(info)
 }
@@ -528,9 +648,10 @@ fn require_schema(format: Option<u32>, path: &Path) -> Result<()> {
         return Ok(());
     }
     Err(StoreError(format!(
-        "database schema v{format} but this build requires v{SCHEMA_VERSION}: schema v2 \
-         stores history as per-script lists and has no migration. This build will not \
-         open or modify that index; stop e-lite, move or delete {} and index again",
+        "database schema v{format} but this build requires v{SCHEMA_VERSION}: there is no \
+         migration, and v3 shortens tx_occurrences, keys utxo_by_script by creation \
+         txnum and drops the unused coinbase flag. This build will not open or modify \
+         that index; stop e-lite, move or delete {} and index again",
         path.display()
     )))
 }
@@ -590,10 +711,30 @@ impl Store {
         // `utxo` and range scans on `history`, so an 8 MiB per-CF default is
         // useless on mainnet.
         let cache = Cache::new_lru_cache(store_opts.cache_bytes.max(8 * 1024 * 1024));
+        let compression = store_opts.compression.db_type();
         let mut opts = Options::default();
         opts.create_if_missing(true);
         opts.create_missing_column_families(true);
-        opts.set_compression_type(DBCompressionType::Lz4);
+        opts.set_compression_type(compression);
+        opts.set_bottommost_compression_type(BOTTOMMOST_COMPRESSION);
+        // Size the levels from the actual data instead of a fixed fan-out:
+        // less space amplification and fewer rewrites once the index is large.
+        opts.set_level_compaction_dynamic_level_bytes(true);
+        opts.set_target_file_size_base(store_opts.target_file_size.max(1024 * 1024));
+        opts.set_level_zero_file_num_compaction_trigger(store_opts.level0_trigger.clamp(2, 64));
+        opts.set_max_bytes_for_level_multiplier(store_opts.level_multiplier.clamp(2.0, 50.0));
+        opts.set_compaction_style(match store_opts.compaction_style {
+            StoreCompactionStyle::Leveled => DBCompactionStyle::Level,
+            StoreCompactionStyle::Universal => DBCompactionStyle::Universal,
+        });
+        let mut uco = UniversalCompactOptions::default();
+        uco.set_size_ratio(store_opts.universal_size_ratio.clamp(1, 16));
+        uco.set_max_size_amplification_percent(
+            store_opts
+                .universal_max_size_amplification_percent
+                .clamp(25, 1000),
+        );
+        opts.set_universal_compaction_options(&uco);
         let max_buffers = store_opts.max_write_buffer_number.clamp(1, 6);
         let per_cf_write = per_cf_write_buffer_bytes(
             store_opts.write_buffer_total_bytes,
@@ -618,8 +759,21 @@ impl Store {
         );
         opts.set_write_buffer_manager(&write_buffer_manager);
         opts.set_max_background_jobs(store_opts.background_jobs.max(1));
-        opts.set_bytes_per_sync(1024 * 1024);
-        opts.set_wal_bytes_per_sync(1024 * 1024);
+        // Compaction and flush share the device with the ingest path. A limiter
+        // keeps a compaction burst from turning pipeline reads into
+        // multi-second waits; the auto-tuned variant adapts to the device.
+        // It must be set before `bytes_per_sync`, which the limiter otherwise
+        // forces back to 1 MiB.
+        if store_opts.compaction_rate_bytes_per_sec > 0 {
+            opts.set_auto_tuned_ratelimiter(
+                store_opts.compaction_rate_bytes_per_sec as i64,
+                100_000,
+                10,
+            );
+        }
+        let per_sync = store_opts.bytes_per_sync.max(64 * 1024);
+        opts.set_bytes_per_sync(per_sync);
+        opts.set_wal_bytes_per_sync(per_sync);
         opts.set_write_buffer_size(per_cf_write);
         opts.set_max_write_buffer_number(max_buffers as i32);
         // Every block writes to most column families in one batch. Flushing them
@@ -629,7 +783,19 @@ impl Store {
         let mut descriptors = Vec::new();
         for name in CF_NAMES {
             let mut cf_opts = Options::default();
-            cf_opts.set_compression_type(DBCompressionType::Lz4);
+            cf_opts.set_compression_type(compression);
+            cf_opts.set_bottommost_compression_type(BOTTOMMOST_COMPRESSION);
+            cf_opts.set_level_compaction_dynamic_level_bytes(true);
+            cf_opts.set_target_file_size_base(store_opts.target_file_size.max(1024 * 1024));
+            cf_opts
+                .set_level_zero_file_num_compaction_trigger(store_opts.level0_trigger.clamp(2, 64));
+            cf_opts
+                .set_max_bytes_for_level_multiplier(store_opts.level_multiplier.clamp(2.0, 50.0));
+            cf_opts.set_compaction_style(match store_opts.compaction_style {
+                StoreCompactionStyle::Leveled => DBCompactionStyle::Level,
+                StoreCompactionStyle::Universal => DBCompactionStyle::Universal,
+            });
+            cf_opts.set_universal_compaction_options(&uco);
             cf_opts.set_write_buffer_size(weighted_write_buffer(
                 store_opts.write_buffer_total_bytes,
                 name,
@@ -637,10 +803,15 @@ impl Store {
             ));
             cf_opts.set_max_write_buffer_number(max_buffers as i32);
             cf_opts.set_write_buffer_manager(&write_buffer_manager);
-            // Bulky sequential ingest: read compaction input in large chunks and
-            // keep level 1 big enough that compaction does not run constantly.
+            // Bulky sequential ingest: read compaction input in large chunks.
+            // With dynamic level bytes the level sizes are derived from the
+            // data; this base is still the reference point the dynamic targets
+            // are computed from (and the point up to which L0 merges into the
+            // bottom level), not a level-1 target.
             cf_opts.set_compaction_readahead_size(2 * 1024 * 1024);
-            cf_opts.set_max_bytes_for_level_base(512 * 1024 * 1024);
+            cf_opts.set_max_bytes_for_level_base(
+                store_opts.max_bytes_for_level_base.max(16 * 1024 * 1024),
+            );
             let mut table = BlockBasedOptions::default();
             table.set_block_cache(&cache);
             table.set_bloom_filter(10.0, true);
@@ -824,15 +995,40 @@ impl Store {
             None => None,
         };
         require_schema(format, &self.path)?;
-        if let Some(tip) = self.committed_tip()? {
+        let tip = self.committed_tip()?;
+        if let Some(tip) = &tip {
             if tip.schema_version != SCHEMA_VERSION {
                 return err(format!(
-                    "committed tip schema v{} but this build requires v{SCHEMA_VERSION}: \
-                     schema v2 has no migration and this build will not open or modify \
-                     that index; move or delete {} and index again",
+                    "committed tip schema v{} but this build requires v{SCHEMA_VERSION}: there is no \
+                     migration and this build will not open or modify that index; move or \
+                     delete {} and index again",
                     tip.schema_version,
                     self.path.display()
                 ));
+            }
+        }
+        let has_data = format.is_some() || tip.is_some();
+        let layout = self.get_meta("layout")?;
+        match layout.as_deref() {
+            Some(value) if value == LAYOUT => {}
+            Some(value) => {
+                return err(format!(
+                    "index layout {} but this build requires {}; delete {} and reindex",
+                    String::from_utf8_lossy(value),
+                    String::from_utf8_lossy(LAYOUT),
+                    self.path.display()
+                ));
+            }
+            None if has_data => {
+                return err(format!(
+                    "index layout is missing (built before the v3 UTXO layout); delete {} and reindex",
+                    self.path.display()
+                ));
+            }
+            None => {
+                // Brand-new database: record the layout before the first commit.
+                let cf = self.cf("meta")?;
+                self.db.put_cf(cf, b"layout", LAYOUT)?;
             }
         }
         Ok(())
@@ -860,7 +1056,7 @@ impl Store {
             let Ok(Some(rec)) = self.get_block(height) else {
                 break;
             };
-            info.push(rec.txnum_base);
+            info.push(rec.txnum_base, rec.tx_count);
         }
     }
 
@@ -888,6 +1084,7 @@ impl Store {
     pub fn init_identity(&self, identity: &NetworkIdentity) -> Result<()> {
         let mut batch = WriteBatch::default();
         self.put_meta(&mut batch, "format", &SCHEMA_VERSION.to_be_bytes())?;
+        self.put_meta(&mut batch, "layout", LAYOUT)?;
         self.put_meta(&mut batch, "network", identity.chain.name().as_bytes())?;
         self.put_meta(&mut batch, "genesis", identity.genesis.as_bytes())?;
         if let Some(challenge) = identity.signet_challenge {
@@ -974,7 +1171,7 @@ impl Store {
     }
 
     /// `(height, tx_pos)` of every confirmed occurrence of `txid`, in chain
-    /// order. Keys carry only the first 8 bytes of the txid; every candidate
+    /// order. Keys carry only the first 5 bytes of the txid; every candidate
     /// is checked against the flat txid file, so a prefix collision (or the
     /// BIP30 duplicate) never returns another transaction.
     pub fn occurrences(&self, txid: Hash32) -> Result<Vec<(u32, u32)>> {
@@ -982,9 +1179,17 @@ impl Store {
         let mut out = Vec::new();
         for item in self.prefix_iter("tx_occurrences", prefix)? {
             let (k, _) = item?;
-            if k.len() != codec::OCCURRENCE_KEY_LEN || &k[..codec::OCCURRENCE_PREFIX_LEN] != prefix
+            if k.len() < codec::OCCURRENCE_PREFIX_LEN
+                || &k[..codec::OCCURRENCE_PREFIX_LEN] != prefix
             {
                 break;
+            }
+            if k.len() != codec::OCCURRENCE_KEY_LEN {
+                return err(format!(
+                    "tx_occurrences key is {} bytes, expected {}; delete the index and reindex",
+                    k.len(),
+                    codec::OCCURRENCE_KEY_LEN
+                ));
             }
             let (_, txnum) = codec::parse_occurrence_key(&k)?;
             if self.txid_at(txnum)? != txid {
@@ -1151,7 +1356,7 @@ impl Store {
         let cf = self.cf("utxo_by_script")?;
         batch.put_cf(
             &cf,
-            codec::script_utxo_key(value.script_hash, op),
+            codec::script_utxo_key(value.script_hash, value.creation_txnum, op.vout),
             codec::script_utxo_value(value),
         );
         Ok(())
@@ -1162,11 +1367,12 @@ impl Store {
         batch: &mut WriteBatch,
         op: &Outpoint,
         script: ScriptHash,
+        creation_txnum: u64,
     ) -> Result<()> {
         let cf = self.cf("utxo")?;
         batch.delete_cf(&cf, codec::utxo_key(op));
         let cf = self.cf("utxo_by_script")?;
-        batch.delete_cf(&cf, codec::script_utxo_key(script, op));
+        batch.delete_cf(&cf, codec::script_utxo_key(script, creation_txnum, op.vout));
         Ok(())
     }
 
@@ -1207,17 +1413,43 @@ impl Store {
         Ok(out)
     }
 
-    pub fn utxos_for_script(&self, script: ScriptHash) -> Result<Vec<(Outpoint, u64, u32, bool)>> {
+    /// Confirmed UTXOs of one script, in chain order. The key carries the
+    /// creation txnum, so no txid read is needed here; callers that serve
+    /// outpoints resolve it with `txid_at`.
+    pub fn script_utxos(&self, script: ScriptHash) -> Result<Vec<(u64, u32, u64)>> {
         let prefix = script.0.as_bytes();
         let mut out = Vec::new();
         for item in self.prefix_iter("utxo_by_script", prefix)? {
             let (k, v) = item?;
-            if k.len() != 68 || &k[..32] != prefix {
+            if k.len() < 32 || &k[..32] != prefix {
                 break;
             }
-            let (_, op) = codec::parse_script_utxo_key(&k)?;
-            let (value, height, coinbase) = codec::parse_script_utxo_value(&v)?;
-            out.push((op, value, height, coinbase));
+            if k.len() != 41 {
+                return err(format!(
+                    "utxo_by_script key is {} bytes, expected 41; delete the index and reindex",
+                    k.len()
+                ));
+            }
+            let (_, txnum, vout) = codec::parse_script_utxo_key(&k)?;
+            out.push((txnum, vout, codec::parse_script_utxo_value(&v)?));
+        }
+        Ok(out)
+    }
+
+    /// Sum of the confirmed UTXOs of one script. Values only: `balance` must
+    /// not pay a txid read per output.
+    pub fn balance_for_script(&self, script: ScriptHash) -> Result<u64> {
+        Ok(self.script_utxos(script)?.iter().map(|(_, _, v)| *v).sum())
+    }
+
+    pub fn utxos_for_script(&self, script: ScriptHash) -> Result<Vec<(Outpoint, u64, u32)>> {
+        let mut out = Vec::new();
+        for (txnum, vout, value) in self.script_utxos(script)? {
+            let txid = self.txid_at(txnum)?;
+            let (height, _) = self.locate_txnum(txnum).ok_or_else(|| {
+                StoreError(format!("utxo txnum {txnum} is outside the block index"))
+            })?;
+            out.push((Outpoint { txid, vout }, value, height));
         }
         Ok(out)
     }
@@ -1540,6 +1772,77 @@ impl Store {
         }
     }
 
+    /// Flush/compaction pressure for the indexing gate. Cheap property reads,
+    /// one commit apart.
+    pub fn io_pressure(&self) -> IoPressure {
+        let (immutable, _) = self.sum_cf_property("rocksdb.num-immutable-mem-table");
+        let (l0, _) = self.sum_cf_property("rocksdb.num-files-at-level0");
+        let (pending, _) = self.sum_cf_property("rocksdb.estimate-pending-compaction-bytes");
+        let running_flushes = self
+            .db
+            .property_int_value("rocksdb.num-running-flushes")
+            .ok()
+            .flatten()
+            .unwrap_or(0);
+        IoPressure {
+            immutable_memtables: immutable,
+            running_flushes,
+            level0_files: l0,
+            pending_compaction_bytes: pending,
+        }
+    }
+
+    /// Pause or resume automatic compaction on every column family.
+    ///
+    /// RocksDB flushes and compactions share one background pool and one
+    /// device; letting a compaction burst run while a flush is queued is what
+    /// turns pipeline reads into multi-second waits. Disabling auto compaction
+    /// does not abort a running job, only stops scheduling new ones.
+    ///
+    /// Note (RocksDB `db.h`): re-enabling through `SetOptions` does **not**
+    /// schedule a compaction by itself; the next flush re-triggers scoring.
+    /// Callers must not hold the gate closed longer than a flush cycle.
+    pub fn set_auto_compaction(&self, enabled: bool) -> Result<()> {
+        let value = if enabled { "false" } else { "true" };
+        for name in CF_NAMES {
+            let cf = self.cf(name)?;
+            self.db
+                .set_options_cf(&cf, &[("disable_auto_compactions", value)])?;
+        }
+        Ok(())
+    }
+
+    /// Force a bottommost rewrite of every column family. A plain
+    /// `compact_range` on files that are already at the last level is a
+    /// trivial move and does not recompress them; `Force` rewrites them, so
+    /// obsolete versions and tombstones are dropped and the bottommost Zstd
+    /// settings are applied. `e-lite compact` runs this with the service
+    /// stopped.
+    pub fn compact_all(&self) -> Result<()> {
+        let mut opts = CompactOptions::default();
+        opts.set_bottommost_level_compaction(BottommostLevelCompaction::Force);
+        for name in CF_NAMES {
+            let cf = self.cf(name)?;
+            self.db
+                .compact_range_cf_opt(cf, None::<&[u8]>, None::<&[u8]>, &opts);
+        }
+        Ok(())
+    }
+
+    /// SST bytes per family, for the before/after report of `compact`.
+    pub fn cf_sst_bytes(&self) -> Result<Vec<(&'static str, u64)>> {
+        let mut out = Vec::with_capacity(CF_NAMES.len());
+        for name in CF_NAMES {
+            let cf = self.cf(name)?;
+            let bytes = self
+                .db
+                .property_int_value_cf(cf, "rocksdb.total-sst-files-size")?
+                .unwrap_or(0);
+            out.push((name, bytes));
+        }
+        Ok(out)
+    }
+
     /// Memory held by table indexes and bloom filters. They live outside the
     /// data block cache, so a budget that ignores them is not a real budget.
     /// Summed over every CF; zero means "not measured" when the property is
@@ -1685,6 +1988,37 @@ impl Store {
         acc
     }
 
+    /// Cheap disk breakdown for the status endpoint and the milestone log:
+    /// RocksDB's `total-sst-files-size` plus the regular files at the top of
+    /// the data directory (WAL, MANIFEST, LOG, txids.dat, log, snapshots). It
+    /// never descends into subdirectories: on mainnet `rawtx-cache` alone can
+    /// hold tens of thousands of files and the recursive walk took minutes
+    /// under I/O load. Subdirectories other than the cache (tls, tor) are a
+    /// few kilobytes and are left out on purpose.
+    pub fn disk_usage_fast_bytes(&self) -> u64 {
+        let (sst, _) = self.sum_cf_property("rocksdb.total-sst-files-size");
+        let mut top = 0u64;
+        if let Ok(rd) = std::fs::read_dir(&self.path) {
+            for e in rd.flatten() {
+                let path = e.path();
+                if self
+                    .exclude
+                    .iter()
+                    .any(|x| path == *x || path.starts_with(x))
+                {
+                    continue;
+                }
+                if let Ok(md) = e.metadata() {
+                    let is_sst = path.extension().map(|x| x == "sst").unwrap_or(false);
+                    if md.is_file() && !is_sst {
+                        top = top.saturating_add(md.len());
+                    }
+                }
+            }
+        }
+        top.saturating_add(sst)
+    }
+
     pub fn txids_path(&self) -> &Path {
         &self.txids_path
     }
@@ -1811,6 +2145,48 @@ mod tests {
     }
 
     #[test]
+    fn compact_all_rewrites_and_keeps_every_family() {
+        let _guard = serial();
+        let dir = tmp("compact-all");
+        let script = ScriptHash::from_script(b"\x53");
+        let txid = Hash32::from_hex(&"55".repeat(32)).unwrap();
+        let op = Outpoint { txid, vout: 2 };
+        let val = UtxoValue {
+            value_sat: 777,
+            script_hash: script,
+            creation_txnum: 0,
+        };
+        {
+            let s = Store::open(&dir).unwrap();
+            let mut b = Store::batch();
+            put_block_at(&s, &mut b, 0, 0, 1);
+            s.put_utxo(&mut b, &op, &val).unwrap();
+            s.merge_history(&mut b, script, &codec::history_entry(0, 0).unwrap())
+                .unwrap();
+            s.put_occurrence(&mut b, txid, 0).unwrap();
+            let tip = IndexedTip {
+                height: 0,
+                block_hash: Hash32([0u8; 32]),
+                schema_version: SCHEMA_VERSION,
+                txnum: 1,
+            };
+            s.commit(b, &tip, &[txid]).unwrap();
+            s.sync_blkinfo(0);
+            assert_eq!(s.cf_sst_bytes().unwrap().len(), CF_NAMES.len());
+            // The real command uses the same entry point; `Force` must not lose
+            // a row and must leave the families readable.
+            s.compact_all().unwrap();
+        }
+        let s = Store::open(&dir).unwrap();
+        assert_eq!(s.committed_tip().unwrap().unwrap().txnum, 1);
+        assert_eq!(s.get_utxo(&op).unwrap().unwrap(), val);
+        assert_eq!(s.history_for_script(script).unwrap().len(), 1);
+        assert_eq!(s.occurrences(txid).unwrap().len(), 1);
+        assert_eq!(s.cf_sst_bytes().unwrap().len(), CF_NAMES.len());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn batched_utxo_lookup_deduplicates_and_preserves_values() {
         let _guard = serial();
         let dir = tmp("batched-utxo");
@@ -1822,8 +2198,7 @@ mod tests {
         let val = UtxoValue {
             value_sat: 12_345,
             script_hash: ScriptHash::from_script(b"\x52"),
-            creation_height: 9,
-            coinbase: false,
+            creation_txnum: 9,
         };
         let mut b = Store::batch();
         s.put_utxo(&mut b, &op, &val).unwrap();
@@ -1989,8 +2364,7 @@ mod tests {
         let val = UtxoValue {
             value_sat: 5000,
             script_hash: script,
-            creation_height: 3,
-            coinbase: false,
+            creation_txnum: 0,
         };
         let mut b = Store::batch();
         put_block_at(&s, &mut b, 0, 0, 1);
@@ -2001,7 +2375,17 @@ mod tests {
             &codec::history_entry(0, codec::HISTORY_FLAG_SPENT).unwrap(),
         )
         .unwrap();
-        s.write_batch(b, true).unwrap();
+        s.commit(
+            b,
+            &IndexedTip {
+                height: 0,
+                block_hash: Hash32([0u8; 32]),
+                schema_version: SCHEMA_VERSION,
+                txnum: 1,
+            },
+            &[op.txid],
+        )
+        .unwrap();
         s.sync_blkinfo(0);
         assert_eq!(s.get_utxo(&op).unwrap().unwrap(), val);
         let utxos = s.utxos_for_script(script).unwrap();
@@ -2097,7 +2481,7 @@ mod tests {
         let s = Store::open(&dir).unwrap();
         let txid_a = Hash32([0x55; 32]);
         let mut txid_b = txid_a;
-        txid_b.0[31] = 0x56; // same first 8 bytes
+        txid_b.0[31] = 0x56; // same first 5 bytes
         assert_eq!(txid_a.as_bytes()[..8], txid_b.as_bytes()[..8]);
 
         let mut b = Store::batch();
@@ -2142,7 +2526,7 @@ mod tests {
             Ok(_) => panic!("a schema v1 database must be refused"),
             Err(e) => e.to_string(),
         };
-        assert!(err.contains("requires v2"), "{err}");
+        assert!(err.contains("requires v3"), "{err}");
         assert!(err.contains("no migration"), "{err}");
         assert!(err.contains("will not open or modify"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
@@ -2201,6 +2585,333 @@ mod tests {
             assert_eq!(reader.count_for(small).unwrap().rows, 1);
             assert_eq!(reader.top_scripts(1).unwrap().top[0].1.rows, 50);
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn layout_marker_rejects_a_foreign_layout() {
+        let _guard = serial();
+        let dir = tmp("layout");
+        let tip = IndexedTip {
+            height: 0,
+            block_hash: Hash32([0u8; 32]),
+            schema_version: SCHEMA_VERSION,
+            txnum: 0,
+        };
+        {
+            let s = Store::open(&dir).unwrap();
+            let mut b = Store::batch();
+            s.put_meta(&mut b, "layout", b"old-layout").unwrap();
+            s.commit_tip_only(b, &tip).unwrap();
+        }
+        let err = match Store::open(&dir) {
+            Ok(_) => panic!("a foreign layout must not open"),
+            Err(e) => e.to_string(),
+        };
+        assert!(err.contains("index layout"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn layout_marker_rejects_a_missing_layout() {
+        let _guard = serial();
+        let dir = tmp("layout-missing");
+        let tip = IndexedTip {
+            height: 0,
+            block_hash: Hash32([0u8; 32]),
+            schema_version: SCHEMA_VERSION,
+            txnum: 0,
+        };
+        {
+            let s = Store::open(&dir).unwrap();
+            let b = Store::batch();
+            s.commit_tip_only(b, &tip).unwrap();
+            let cf = s.cf("meta").unwrap();
+            s.db.delete_cf(cf, b"layout").unwrap();
+        }
+        let err = match Store::open(&dir) {
+            Ok(_) => panic!("a missing layout must not open"),
+            Err(e) => e.to_string(),
+        };
+        assert!(err.contains("layout is missing"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn io_options_open_write_and_reopen() {
+        let _guard = serial();
+        let dir = tmp("io-options");
+        let script = ScriptHash::from_script(b"\x51");
+        let txid = Hash32::from_hex(&"66".repeat(32)).unwrap();
+        let op = Outpoint { txid, vout: 1 };
+        let val = UtxoValue {
+            value_sat: 1234,
+            script_hash: script,
+            creation_txnum: 0,
+        };
+        let opts = StoreOptions {
+            compression: StoreCompression::Zstd,
+            compaction_rate_bytes_per_sec: 24 * 1024 * 1024,
+            bytes_per_sync: 8 * 1024 * 1024,
+            max_write_buffer_number: 4,
+            ..StoreOptions::default()
+        };
+        {
+            let s = Store::open_with(&dir, opts).unwrap();
+            let mut b = Store::batch();
+            put_block_at(&s, &mut b, 0, 0, 1);
+            s.put_utxo(&mut b, &op, &val).unwrap();
+            s.merge_history(&mut b, script, &codec::history_entry(0, 0).unwrap())
+                .unwrap();
+            let tip = IndexedTip {
+                height: 0,
+                block_hash: Hash32([7u8; 32]),
+                schema_version: SCHEMA_VERSION,
+                txnum: 1,
+            };
+            s.commit(b, &tip, &[txid]).unwrap();
+            s.sync_blkinfo(0);
+            s.compact_all().unwrap();
+        }
+        // Reopening with the defaults must read a database written with Zstd
+        // and the limiter: mixed compression is not a schema change.
+        let s = Store::open(&dir).unwrap();
+        s.sync_blkinfo(0);
+        assert_eq!(s.get_utxo(&op).unwrap().map(|v| v.value_sat), Some(1234));
+        assert_eq!(s.history_for_script(script).unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lock_busy_is_classified() {
+        let real = StoreError(
+            "rocksdb: IO error: While lock file: /data/LOCK: Resource temporarily unavailable"
+                .to_string(),
+        );
+        assert!(real.is_lock_busy());
+        assert!(!StoreError("rocksdb: Corruption: checksum mismatch".to_string()).is_lock_busy());
+        assert!(
+            !StoreError("rocksdb: IO error: No such file or directory".to_string()).is_lock_busy()
+        );
+        assert!(!StoreError("layout is missing".to_string()).is_lock_busy());
+    }
+
+    #[test]
+    fn opening_a_locked_store_reports_lock_busy() {
+        let _guard = serial();
+        let dir = tmp("lock-busy");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("LOCK"), b"").unwrap();
+        // fcntl locks never conflict inside one process: take it from another.
+        let mut holder = match std::process::Command::new("python3")
+            .arg("-c")
+            .arg(
+                "import fcntl,sys,time\n\
+                 f=open(sys.argv[1],'r+b')\n\
+                 fcntl.lockf(f,fcntl.LOCK_EX)\n\
+                 print('locked',flush=True)\n\
+                 time.sleep(30)",
+            )
+            .arg(dir.join("LOCK"))
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+        {
+            Ok(child) => child,
+            Err(_) => {
+                let _ = std::fs::remove_dir_all(&dir);
+                return;
+            }
+        };
+        // Wait until the child reports the lock is held.
+        if let Some(out) = holder.stdout.as_mut() {
+            let mut line = String::new();
+            let _ = std::io::BufRead::read_line(&mut std::io::BufReader::new(out), &mut line);
+        }
+        let err = match Store::open(&dir) {
+            Ok(_) => panic!("the LOCK is held by another process"),
+            Err(e) => e,
+        };
+        assert!(err.is_lock_busy(), "{err}");
+        let _ = holder.kill();
+        let _ = holder.wait();
+        let reopened = Store::open(&dir).expect("the lock is released after the holder dies");
+        drop(reopened);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fast_disk_usage_skips_subdirectories() {
+        let _guard = serial();
+        let dir = tmp("fast-usage");
+        let script = ScriptHash::from_script(b"\x52");
+        let txid = Hash32::from_hex(&"77".repeat(32)).unwrap();
+        let op = Outpoint { txid, vout: 0 };
+        let val = UtxoValue {
+            value_sat: 42,
+            script_hash: script,
+            creation_txnum: 0,
+        };
+        let s = Store::open(&dir).unwrap();
+        let mut b = Store::batch();
+        put_block_at(&s, &mut b, 0, 0, 1);
+        s.put_utxo(&mut b, &op, &val).unwrap();
+        s.merge_history(&mut b, script, &codec::history_entry(0, 0).unwrap())
+            .unwrap();
+        let tip = IndexedTip {
+            height: 0,
+            block_hash: Hash32([9u8; 32]),
+            schema_version: SCHEMA_VERSION,
+            txnum: 1,
+        };
+        s.commit(b, &tip, &[txid]).unwrap();
+        s.flush().unwrap();
+        // A cache-like subdirectory: the old recursive walk counted it, the
+        // fast breakdown must not descend into it.
+        let cache = dir.join("rawtx-cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::write(cache.join("a.tx"), vec![0u8; 4096]).unwrap();
+        let fast = s.disk_usage_fast_bytes();
+        let full = s.disk_usage_bytes();
+        assert!(fast > 0, "{fast}");
+        assert!(
+            full >= fast + 4096,
+            "fast={fast} full={full}: the cache subdirectory must be skipped by the fast path"
+        );
+        assert!(
+            fast >= std::fs::metadata(s.txids_path()).unwrap().len(),
+            "top-level files (txids.dat) must be counted: fast={fast}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compaction_geometry_options_are_applied_to_every_family() {
+        let _guard = serial();
+        let dir = tmp("geometry");
+        let opts = StoreOptions {
+            level0_trigger: 6,
+            level_multiplier: 12.0,
+            target_file_size: 128 * 1024 * 1024,
+            max_bytes_for_level_base: 1024 * 1024 * 1024,
+            ..StoreOptions::default()
+        };
+        {
+            let _s = Store::open_with(&dir, opts).unwrap();
+        }
+        let mut best: Option<(std::time::SystemTime, std::path::PathBuf)> = None;
+        for e in std::fs::read_dir(&dir).unwrap().flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if name.starts_with("OPTIONS-") {
+                let t = e.metadata().and_then(|m| m.modified()).ok();
+                if let Some(t) = t {
+                    if best.as_ref().is_none_or(|(bt, _)| t >= *bt) {
+                        best = Some((t, e.path()));
+                    }
+                }
+            }
+        }
+        let txt = std::fs::read_to_string(best.expect("OPTIONS file").1).unwrap();
+        assert!(
+            txt.matches("level0_file_num_compaction_trigger=6").count() >= CF_NAMES.len(),
+            "trigger not applied to every CF"
+        );
+        assert!(
+            txt.matches("max_bytes_for_level_multiplier=12.000000")
+                .count()
+                >= CF_NAMES.len(),
+            "multiplier not applied to every CF"
+        );
+        assert!(
+            txt.matches("target_file_size_base=134217728").count() >= CF_NAMES.len(),
+            "target file size not applied to every CF"
+        );
+        assert!(
+            txt.matches("max_bytes_for_level_base=1073741824").count() >= CF_NAMES.len(),
+            "level base not applied to every CF"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn universal_compaction_style_is_applied() {
+        let _guard = serial();
+        let dir = tmp("universal");
+        let opts = StoreOptions {
+            compaction_style: StoreCompactionStyle::Universal,
+            universal_max_size_amplification_percent: 150,
+            ..StoreOptions::default()
+        };
+        {
+            let _s = Store::open_with(&dir, opts).unwrap();
+        }
+        let mut best = None;
+        for e in std::fs::read_dir(&dir).unwrap().flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if name.starts_with("OPTIONS-") {
+                let t = e.metadata().and_then(|m| m.modified()).ok();
+                if let Some(t) = t {
+                    if best.as_ref().is_none_or(|(bt, _)| t >= *bt) {
+                        best = Some((t, e.path()));
+                    }
+                }
+            }
+        }
+        let txt = std::fs::read_to_string(best.expect("OPTIONS file").1).unwrap();
+        assert!(
+            txt.matches("compaction_style=kCompactionStyleUniversal")
+                .count()
+                >= CF_NAMES.len(),
+            "universal style not applied to every CF"
+        );
+        assert!(
+            txt.contains("max_size_amplification_percent=150"),
+            "universal size amplification not applied"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn universal_compaction_writes_reads_and_reopens() {
+        let _guard = serial();
+        let dir = tmp("universal-rw");
+        let script = ScriptHash::from_script(b"\x53");
+        let txid = Hash32::from_hex(&"88".repeat(32)).unwrap();
+        let op = Outpoint { txid, vout: 2 };
+        let val = UtxoValue {
+            value_sat: 777,
+            script_hash: script,
+            creation_txnum: 0,
+        };
+        let opts = StoreOptions {
+            compaction_style: StoreCompactionStyle::Universal,
+            compression: StoreCompression::Zstd,
+            ..StoreOptions::default()
+        };
+        {
+            let s = Store::open_with(&dir, opts.clone()).unwrap();
+            let mut b = Store::batch();
+            put_block_at(&s, &mut b, 0, 0, 1);
+            s.put_utxo(&mut b, &op, &val).unwrap();
+            s.merge_history(&mut b, script, &codec::history_entry(0, 0).unwrap())
+                .unwrap();
+            let tip = IndexedTip {
+                height: 0,
+                block_hash: Hash32([9u8; 32]),
+                schema_version: SCHEMA_VERSION,
+                txnum: 1,
+            };
+            s.commit(b, &tip, &[txid]).unwrap();
+            s.sync_blkinfo(0);
+            s.compact_all().unwrap();
+            // After a compaction, reads and the history merge still work.
+            assert_eq!(s.get_utxo(&op).unwrap().map(|v| v.value_sat), Some(777));
+            assert_eq!(s.history_for_script(script).unwrap().len(), 1);
+        }
+        let s = Store::open_with(&dir, opts).unwrap();
+        s.sync_blkinfo(0);
+        assert_eq!(s.get_utxo(&op).unwrap().map(|v| v.value_sat), Some(777));
+        assert_eq!(s.history_for_script(script).unwrap().len(), 1);
+        assert_eq!(s.committed_tip().unwrap().map(|t| t.height), Some(0));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

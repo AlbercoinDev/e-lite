@@ -15,7 +15,14 @@ pub(crate) fn cmd_serve(cfg: &Config, chain: Chain) -> R<()> {
         eprintln!("[e-lite] WARNING: managed Tor unavailable: {e}");
     }
     let cfg = &prepared;
-    let store = open_store(cfg, chain)?;
+    let store = open_store_with_retry(
+        cfg,
+        chain,
+        tuning::initial_cache_mib(cfg),
+        std::thread::available_parallelism()
+            .map(|n| n.get().clamp(1, 8))
+            .unwrap_or(4),
+    )?;
     let core = core_client(cfg, chain)?;
     let flag = shutdown_flag();
     // `serve` is the offline mode: never start or stop Core.
@@ -168,13 +175,14 @@ pub(crate) fn cmd_serve(cfg: &Config, chain: Chain) -> R<()> {
         std::thread::sleep(Duration::from_secs(1));
     }
     shared.shutdown.store(true, Ordering::SeqCst);
-    if let Some(rt) = &mut tor_runtime {
-        rt.stop();
-    }
+    shared.resolver.stop_background();
     let _ = transports.mempool.join();
     let _ = transports.notifications.join();
     let _ = transports.memory.join();
     core_sup.stop();
+    if let Some(rt) = &mut tor_runtime {
+        rt.stop();
+    }
     el_serve::log_rawtx_summary(&shared);
     println!(
         "[e-lite] stopped at {} (uptime {})",
@@ -205,8 +213,16 @@ pub(crate) fn cmd_run(cfg: &Config, chain: Chain) -> R<()> {
     eprintln!("[e-lite] machine plan: {}", plan.describe());
     let rotational = plan.data_disk.kind == tuning::DiskKind::Hdd;
     let tunables = Arc::new(Tunables::new_with_plan(cfg, rotational, Some(&plan)));
-    let store = open_store_with(cfg, chain, tunables.cache_mib(), tunables.background_jobs())?;
+    let store =
+        open_store_with_retry(cfg, chain, tunables.cache_mib(), tunables.background_jobs())?;
     tunables.apply_store(&store);
+    if let Ok(Some(raw)) = store.get_meta("avg_block_bytes") {
+        if raw.len() == 8 {
+            let mut b = [0u8; 8];
+            b.copy_from_slice(&raw);
+            tunables.seed_avg_block_bytes(u64::from_be_bytes(b));
+        }
+    }
     warn_if_disk_low(cfg, chain);
     let flag = shutdown_flag();
     let from_zero = store.committed_tip().ok().flatten().is_none();
@@ -375,14 +391,16 @@ pub(crate) fn cmd_run(cfg: &Config, chain: Chain) -> R<()> {
     }
     if flag.load(Ordering::SeqCst) || index_thread.is_finished() {
         shared.shutdown.store(true, Ordering::SeqCst);
-        if let Some(rt) = &mut tor_runtime {
-            rt.stop();
-        }
+        shared.resolver.stop_background();
+        flag.store(true, Ordering::SeqCst);
+        let _ = controller.join();
         let result = index_thread
             .join()
             .unwrap_or_else(|_| fail("index thread panicked"));
-        flag.store(true, Ordering::SeqCst);
-        let _ = controller.join();
+        if let Some(rt) = &mut tor_runtime {
+            rt.stop();
+        }
+        el_serve::log_rawtx_summary(&shared);
         println!(
             "[e-lite] stopped at {} (uptime {})",
             format_local_time(SystemTime::now()),
@@ -403,14 +421,14 @@ pub(crate) fn cmd_run(cfg: &Config, chain: Chain) -> R<()> {
     let transports = match start_transports(&shared, cfg) {
         Ok(t) => t,
         Err(e) => {
-            flag.store(true, Ordering::SeqCst);
             shared.shutdown.store(true, Ordering::SeqCst);
-            if let Some(rt) = &mut tor_runtime {
-                rt.stop();
-            }
+            shared.resolver.stop_background();
             flag.store(true, Ordering::SeqCst);
             let _ = controller.join();
             let _ = index_thread.join();
+            if let Some(rt) = &mut tor_runtime {
+                rt.stop();
+            }
             return Err(e);
         }
     };
@@ -427,9 +445,7 @@ pub(crate) fn cmd_run(cfg: &Config, chain: Chain) -> R<()> {
         std::thread::sleep(Duration::from_secs(1));
     }
     shared.shutdown.store(true, Ordering::SeqCst);
-    if let Some(rt) = &mut tor_runtime {
-        rt.stop();
-    }
+    shared.resolver.stop_background();
     let _ = transports.mempool.join();
     let _ = transports.notifications.join();
     let _ = transports.memory.join();
@@ -438,6 +454,9 @@ pub(crate) fn cmd_run(cfg: &Config, chain: Chain) -> R<()> {
     let result = index_thread
         .join()
         .unwrap_or_else(|_| fail("index thread panicked"));
+    if let Some(rt) = &mut tor_runtime {
+        rt.stop();
+    }
     el_serve::log_rawtx_summary(&shared);
     println!(
         "[e-lite] stopped at {} (uptime {})",

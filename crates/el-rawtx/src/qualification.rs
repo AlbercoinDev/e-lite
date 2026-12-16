@@ -398,15 +398,29 @@ fn samples(store: &Store, chain: Chain, tx: bool) -> (Vec<Hash32>, Option<Hash32
 pub(crate) struct Worker {
     stop: Arc<AtomicBool>,
     event: Arc<Availability>,
+    active: Arc<Mutex<Option<AttemptCtl>>>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Drop for Worker {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        self.event.notify();
+        self.stop();
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
+        }
+    }
+}
+
+impl Worker {
+    /// Ask the probe loop to stop without joining (AUD-204): idempotent and
+    /// callable from any thread. A probe in flight is aborted and wakes at once.
+    pub(crate) fn stop(&self) {
+        self.stop.store(true, Ordering::Release);
+        self.event.notify();
+        let ctl = self.active.lock().ok().and_then(|active| active.clone());
+        if let Some(ctl) = ctl {
+            ctl.abort();
+            ctl.close_sockets();
         }
     }
 }
@@ -425,6 +439,8 @@ impl Worker {
         }
         let stop = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&stop);
+        let active = Arc::new(Mutex::new(None::<AttemptCtl>));
+        let active_ctl = Arc::clone(&active);
         let event = Arc::clone(&gate.event);
         let thread = std::thread::Builder::new()
             .name("el-provider-probe".into())
@@ -432,7 +448,7 @@ impl Worker {
                 let mut schedule = Schedule::default();
                 let mut public = (Vec::new(), None);
                 let mut resample = Instant::now();
-                while !flag.load(Ordering::Relaxed) {
+                while !flag.load(Ordering::Acquire) {
                     let seq = gate.event.sequence();
                     let now = Instant::now();
                     if now >= resample {
@@ -499,6 +515,9 @@ impl Worker {
                             None
                         };
                         if !route.tor || stream.is_some() {
+                            if flag.load(Ordering::Acquire) {
+                                break;
+                            }
                             schedule.cursor = i + 1;
                             schedule.prefer_block = !route.block;
                             let ctl = match target {
@@ -506,6 +525,13 @@ impl Worker {
                                 Target::Tx(..) => AttemptCtl::new(),
                             }
                             .with_health(false);
+                            {
+                                let mut slot = active_ctl.lock().unwrap_or_else(|p| p.into_inner());
+                                if flag.load(Ordering::Acquire) {
+                                    break;
+                                }
+                                *slot = Some(ctl.clone());
+                            }
                             let result = match target {
                                 Target::Tx(..) => target.probe(
                                     &ctl.with_streams(Arc::clone(&governor), Lane::Decoy, stream),
@@ -519,6 +545,13 @@ impl Worker {
                                     result
                                 }
                             };
+                            {
+                                let mut slot = active_ctl.lock().unwrap_or_else(|p| p.into_inner());
+                                *slot = None;
+                            }
+                            if flag.load(Ordering::Acquire) {
+                                break;
+                            }
                             if crate::debug_logs() && result != ProbeResult::Local {
                                 el_model::debug_event!(
                                     "provider probe src={} ep={} tor={} {:?} {} ms",
@@ -540,6 +573,7 @@ impl Worker {
         Some(Self {
             stop,
             event,
+            active,
             thread: Some(thread),
         })
     }
@@ -595,5 +629,110 @@ mod tests {
         q.complete(endpoint.clone(), ProbeResult::Fast, Duration::from_secs(1));
         assert_ne!(q.admit(&endpoint), Some(generation));
         assert_eq!(q.snapshot().ready, 1);
+    }
+
+    #[test]
+    fn stop_aborts_a_probe_in_flight_and_returns_quickly() {
+        use crate::Endpoint;
+        use el_model::{BlockRecord, IndexedTip};
+        use std::sync::mpsc;
+
+        struct BlockingSource {
+            started: mpsc::Sender<()>,
+        }
+        impl BlockSource for BlockingSource {
+            fn name(&self) -> &str {
+                "blocking"
+            }
+            fn fetch_block(&self, _: &Hash32) -> crate::Result<Vec<u8>> {
+                unreachable!()
+            }
+            fn requires_qualification(&self) -> bool {
+                true
+            }
+            fn probe_endpoints(&self) -> Vec<Endpoint> {
+                vec![Endpoint::whole()]
+            }
+            fn fetch_endpoint(
+                &self,
+                _: &Endpoint,
+                _: &Hash32,
+                _: Instant,
+                _: FetchMode,
+                ctl: &AttemptCtl,
+            ) -> crate::Result<Vec<u8>> {
+                let _ = self.started.send(());
+                while !ctl.aborted() {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(crate::RawtxError::Unavailable("stopped".into()))
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "e-lite-qualification-stop-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let store = Arc::new(Store::open(&dir).unwrap());
+        let hash = Hash32([0x22; 32]);
+        let mut batch = Store::batch();
+        store
+            .put_block(
+                &mut batch,
+                &BlockRecord {
+                    height: 1,
+                    hash,
+                    header: [0u8; 80],
+                    tx_count: 1,
+                    txnum_base: 0,
+                },
+            )
+            .unwrap();
+        store
+            .commit_tip_only(
+                batch,
+                &IndexedTip {
+                    height: 1,
+                    block_hash: hash,
+                    schema_version: el_model::codec::SCHEMA_VERSION,
+                    txnum: 0,
+                },
+            )
+            .unwrap();
+
+        let (started_tx, started_rx) = mpsc::channel();
+        let source = Arc::new(BlockingSource {
+            started: started_tx,
+        });
+        let gate = Qualification::new(Arc::new(Availability::default()));
+        let worker = Worker::start(
+            gate,
+            TorGovernor::new(2),
+            Arc::clone(&store),
+            Chain::Regtest,
+            Vec::new(),
+            vec![source],
+        )
+        .expect("worker starts");
+        started_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("probe starts");
+        let stopping = Instant::now();
+        worker.stop();
+        assert!(
+            stopping.elapsed() < Duration::from_secs(1),
+            "stop must not wait for the probe timeout"
+        );
+        drop(worker);
+        assert!(
+            stopping.elapsed() < Duration::from_secs(1),
+            "drop joins the aborted worker at once: {:?}",
+            stopping.elapsed()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -54,6 +54,11 @@ no migration): after the update the node refuses the old index and stops.
 Move or delete `<data-dir>/<network>/` and index from zero; see
 [`OPERATIONS.md`](OPERATIONS.md#schema-v2-a-fresh-index-is-required).
 
+**The `perf/size-compaction` branch uses schema v3** (no migration): a v2
+index or a v3 index built before the final UTXO layout is refused. Delete the
+data directory and index from zero; the layout and expected sizes are in
+[`benchmarks/schema-v3.md`](benchmarks/schema-v3.md).
+
 The installer:
 
 1. downloads the latest release tarball or `.deb`;

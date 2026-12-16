@@ -1,5 +1,95 @@
 # Changelog
 
+## Unreleased
+
+- Clean shutdown (AUD-204): SIGTERM now cancels the rawtx background work
+  (provider probes, Tor governor, per-txid batcher) through
+  `Resolver::stop_background`, the mempool refresh, notification loops, the
+  prepared-block wait and the readers observe the shutdown flag, and the
+  managed Tor is stopped after the node instead of before it. No more
+  multi-minute hang with `tor governor: pause ...` lines after Core and Tor
+  have stopped.
+- Restart robustness (AUD-209, AUD-210): the Core supervisor never starts a
+  second bitcoind on its datadir, keeps the pid file of a live Core it could
+  not verify, writes it atomically and adopts by `/proc` scan; the daemon
+  retries a busy RocksDB `LOCK` for up to 30 s on start instead of exiting.
+- Status and accounting (AUD-211, AUD-212, AUD-213): `/status` and the
+  milestone log use a cheap DB size breakdown (no recursive walk of
+  `rawtx-cache`), the metrics listener handles connections with a timeout and
+  a cap, the block-size estimate is persisted in `meta` with a short warmup,
+  and cgroup reclaimable memory counts `file - shmem`.
+
+- Compaction geometry is configurable: `index.level0_trigger` (default 4,
+  2..16), `index.level_multiplier` (default 10) and `index.target_file_size_mib`
+  (default 256, 16..2048). Changing the geometry of an existing index triggers
+  a re-levelling storm that rewrites gigabytes; a measured mainnet run showed
+  that a higher `level_multiplier` does not lower write amplification. Defaults
+  are unchanged and the knobs are cold (restart to apply).
+
+- More compaction knobs for the write-amplification experiments:
+  `index.max_bytes_for_level_base_mib` (default 512),
+  `index.compaction_style = "leveled"|"universal"` (default leveled) and
+  `index.universal_max_size_amp_percent` (default 200). Cold; changing the
+  style on an existing index re-compacts it.
+
+- New opt-in `index.compaction_gate`: pauses automatic compaction while a
+  flush is queued or while Core is downloading, and resumes it when e-lite
+  drains alone. Flushes never wait (the ingest path keeps the device) and the
+  gate reopens by itself above L0 40 files or 4 GiB of pending compaction
+  bytes. Default `false`: without it nothing changes. See `AUD-208` and
+  `docs/benchmarks/mainnet-ibd-io.md`.
+
+- Bulk-ingest I/O controls, aimed at the bottleneck measured on a live mainnet
+  run (`docs/benchmarks/mainnet-ibd-io.md`, AUD-208): `index.compaction_rate_mib`
+  installs an auto-tuned flush/compaction rate limiter so a compaction burst
+  cannot turn pipeline reads into multi-second waits; `index.compression`
+  selects `zstd` above the bottommost level (fewer bytes rewritten, CPU that
+  bulk ingest leaves idle); `index.bytes_per_sync_mib` raises the SST/WAL sync
+  granularity; `index.write_buffers` sets the memtables per column family; and
+  an explicit `index.background_jobs` is no longer capped by the CPU count.
+  Every default is unchanged (`0`/`lz4`/`1 MiB`/`3`), so existing runs behave
+  exactly as before unless a value is set.
+
+- Index size and compaction: the bottommost RocksDB level is now written with
+  Zstd (the upper levels stay on LZ4 unless `index.compression = "zstd"`),
+  levels are sized from the actual data
+  (`level_compaction_dynamic_level_bytes`) and SST files target 256 MiB
+  instead of the 64 MiB default. RocksDB reads a database with mixed
+  compression, so this is **not** a schema change and an existing index keeps
+  working; the space gain arrives as compactions rewrite old files. The
+  from-zero size and IBD benchmark are pending, so the v2 acceptance numbers
+  in `docs/benchmarks/schema-v2-testnet4.md` still describe the LZ4-only
+  default.
+
+- New `e-lite compact` command: forces a bottommost rewrite of every column
+  family (Zstd bottommost, LZ4 above) and drops obsolete versions and
+  tombstones. Measured on the testnet4 index: -15.7 % SST with LZ4 and
+  -27.0 % with the bottommost Zstd default, without a schema change. The
+  service must be stopped; the command prints per-family before/after bytes
+  and verifies that the committed tip did not change.
+
+- **Schema v3 (no migration).** `tx_occurrences` keys keep only a 5-byte
+  txid prefix (10-byte rows; every candidate is still verified against
+  `txids.dat`); `utxo_by_script` is keyed by `script + creation_txnum + vout`
+  (41-byte key, 8-byte value) with the height derived from `blkinfo`, and the
+  `utxo` value carries the creation txnum instead of the height (45 bytes).
+  The unused `coinbase` flag is gone. A coinbase that duplicates an earlier
+  txid (BIP30) deletes the old script row and records it in undo before the
+  new one is created; the guard is covered by a same-block and a
+  separate-commit reorg test.
+- The index now records a `meta.layout` marker. A v3 index built before this
+  commit (44/12-byte UTXO values, 68-byte script keys, 13-byte occurrences)
+  is refused with a reindex message instead of opening with silent empty
+  balances. Delete it and index from zero; there is no migration.
+- Documentation: the 102-135 GB figure attributed to Fulcrum is from its
+  README (Aug 2023); a 2026 report puts it at ~190 GB and it requires
+  `txindex=1`. e-lite's current measured/estimated footprint is in
+  `docs/benchmarks/schema-v3.md`; do not quote the old Fulcrum number as a
+  current e-lite target. `history` keeps the schema v2 6-byte format:
+  measured on the testnet4 index, 5-byte entries grow the Zstd SST by 4.47 %,
+  so the encoding is deliberately unchanged. The writer, doctor and snapshot
+  manifest refuse v1 and v2.
+
 ## 0.1.1-alpha.1.0 — 2026-12-09
 
 - **The index format changes. There is no migration.** A v1 database, a v1

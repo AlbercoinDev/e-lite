@@ -3,36 +3,57 @@
 use super::*;
 
 /// Serve `/status`, `/metrics` and `/healthz` on an already-bound listener.
+///
+/// Each connection runs on its own thread with a short read/write timeout and
+/// a hard cap on concurrent handlers. Before this, the single accept loop did a
+/// blocking `read()` with no timeout: one client that connected and sent
+/// nothing hung `/status` and `/metrics` for everyone, and a slow `/status`
+/// (the recursive disk walk) serialised every other request.
 pub fn start_metrics_on(shared: Arc<Shared>, listener: TcpListener) -> std::thread::JoinHandle<()> {
+    const MAX_ACTIVE: usize = 8;
+    static ACTIVE: AtomicUsize = AtomicUsize::new(0);
     std::thread::spawn(move || {
         for incoming in listener.incoming() {
             let mut stream = match incoming {
                 Ok(s) => s,
                 Err(_) => continue,
             };
-            let mut buf = [0u8; 2048];
-            let n = stream.read(&mut buf).unwrap_or(0);
-            let req = String::from_utf8_lossy(&buf[..n]);
-            let path = req
-                .lines()
-                .next()
-                .and_then(|l| l.split_whitespace().nth(1))
-                .unwrap_or("/");
-            let (ctype, body) = match path {
-                "/status" => ("application/json", shared.status_json().to_string()),
-                "/healthz" => ("text/plain", "ok\n".to_string()),
-                "/metrics" => ("text/plain; version=0.0.4", metrics_text(&shared)),
-                _ => (
-                    "text/plain",
-                    "e-lite: try /status, /metrics or /healthz\n".to_string(),
-                ),
-            };
-            let resp = format!(
-                "HTTP/1.0 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(),
-                body
-            );
-            let _ = stream.write_all(resp.as_bytes());
+            if ACTIVE.fetch_add(1, Ordering::AcqRel) >= MAX_ACTIVE {
+                ACTIVE.fetch_sub(1, Ordering::AcqRel);
+                continue;
+            }
+            let shared = Arc::clone(&shared);
+            std::thread::Builder::new()
+                .name("el-metrics-conn".to_string())
+                .spawn(move || {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                    let mut buf = [0u8; 2048];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let (ctype, body) = match path {
+                        "/status" => ("application/json", shared.status_json().to_string()),
+                        "/healthz" => ("text/plain", "ok\n".to_string()),
+                        "/metrics" => ("text/plain; version=0.0.4", metrics_text(&shared)),
+                        _ => (
+                            "text/plain",
+                            "e-lite: try /status, /metrics or /healthz\n".to_string(),
+                        ),
+                    };
+                    let resp = format!(
+                        "HTTP/1.0 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    ACTIVE.fetch_sub(1, Ordering::AcqRel);
+                })
+                .ok();
         }
     })
 }

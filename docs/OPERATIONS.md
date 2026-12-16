@@ -434,8 +434,37 @@ Hot reload:
 pkill -USR1 -o -f 'e-lite run'   # -o: the watching parent, which passes it on
 ```
 
-Cold fields (`prune_mib`, `block_source`, `reorg_window`, data dir/network)
-require restart. Full details in [`TUNING.md`](TUNING.md).
+Cold fields (`prune_mib`, `block_source`, `reorg_window`, data dir/network,
+and the RocksDB layout knobs `write_buffer_mib`, `write_buffers`,
+`compression`, `level0_trigger`, `level_multiplier`, `target_file_size_mib`,
+`compaction_rate_mib`, `bytes_per_sync_mib`, `compaction_gate`,
+`max_bytes_for_level_base_mib`, `compaction_style`,
+`universal_max_size_amp_percent`) require a
+restart; changing the compaction geometry on an existing index triggers a
+re-levelling storm. Full details in [`TUNING.md`](TUNING.md).
+
+## Settling compaction
+
+A from-zero index can finish with obsolete versions and level-5 files that
+RocksDB has not reclaimed even when `pending_compaction_bytes` is 0. Stop
+e-lite and run:
+
+```bash
+e-lite compact --network mainnet --allow-mainnet
+```
+
+It forces a bottommost rewrite of every family with the current options
+(Zstd at the bottommost level, and Zstd or LZ4 above according to
+`index.compression`), so old files are recompressed and
+tombstones are dropped. On testnet4 (2.9 GB, 4 jobs) it took 5-6 minutes and
+reduced the SSTs by 15.7 % with LZ4 and 27.0 % with the bottommost Zstd
+default; on mainnet it is hours and I/O-bound. It needs free space for the
+rewritten files (roughly the largest family) and takes the database lock, so
+the service must be stopped. A plain `compact_range` would be a trivial move
+on files already at the last level; the command forces it.
+
+The command prints per-family before/after bytes and refuses to continue if
+the committed tip changes.
 
 ## Logs
 
@@ -600,6 +629,35 @@ Restarting e-lite also releases the in-memory block cache; clearing the disk
 cache alone does not reduce RAM. Never delete the data directory: the index,
 Core, TLS and the onion keys live there. `e-lite cache clear` only removes the
 rawtx cache and refuses any other path.
+
+### A pruned Core and the wallet's first load
+
+When the wallet's transactions are below Core's `pruneheight`, every
+`transaction.get` is an external recovery, and the first load is bounded by
+Tor. Measured on testnet4 with `prune_mib = 1` (see
+[benchmarks/cold-load-pruned-core.md](benchmarks/cold-load-pruned-core.md)):
+
+| Configuration | First load |
+|---|---:|
+| Defaults (txid first, no history prefetch) | 620-709 s |
+| `prefetch_history_blocks = 16` | 254 s |
+| `path = "block"` + `prefetch_history_blocks = 16` | 267 s, no txid leaves |
+| `advertise_electrumx_compat = true` (batches) | 261 s (no gain) |
+| `tor_streams = 16` | 296 s (Tor saturates) |
+
+For a pruned node, prefer whole-block recovery with history prefetch: it is as
+fast as the txid-first default and sends no wallet txid to public servers.
+
+```toml
+[rawtx]
+path = "block"
+prefetch_history_blocks = 16
+```
+
+Do not raise `tor_streams` above 8 on a home Tor: the governor allows it but
+downloads start aborting. The default 256-block prefetch window needs no
+change; it measures the same as 16 (it queues more jobs, not more traffic).
+
 
 ## Monitoring
 

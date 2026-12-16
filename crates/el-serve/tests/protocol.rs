@@ -51,8 +51,7 @@ fn fixture() -> (Fixture, ScriptHash, Hash32) {
     let utxo = UtxoValue {
         value_sat: 1000,
         script_hash: script,
-        creation_height: 0,
-        coinbase: true,
+        creation_txnum: 0,
     };
 
     let mut batch = Store::batch();
@@ -1207,9 +1206,23 @@ fn listunspent_follows_block_order_not_txid_order() {
     let s = &fx.shared;
     let late = Hash32::from_hex(&"01".repeat(32)).unwrap(); // smallest txid, last in block
     let middle = Hash32::from_hex(&"ff".repeat(32)).unwrap(); // largest txid, middle
+    let block1 = Hash32::from_hex(&"02".repeat(32)).unwrap();
     let mut batch = Store::batch();
-    for (id, pos) in [(late, 2u32), (middle, 1u32)] {
-        s.store.put_occurrence(&mut batch, id, pos as u64).unwrap();
+    s.store
+        .put_block(
+            &mut batch,
+            &BlockRecord {
+                height: 1,
+                hash: block1,
+                header: [0x02; 80],
+                tx_count: 3,
+                txnum_base: 1,
+            },
+        )
+        .unwrap();
+    // txnum 1 is a filler, 2 is `middle` (pos 1) and 3 is `late` (pos 2).
+    for (id, txnum, pos) in [(middle, 2u64, 1u32), (late, 3, 2)] {
+        s.store.put_occurrence(&mut batch, id, txnum).unwrap();
         s.store
             .put_utxo(
                 &mut batch,
@@ -1217,25 +1230,24 @@ fn listunspent_follows_block_order_not_txid_order() {
                 &UtxoValue {
                     value_sat: 5,
                     script_hash: script,
-                    creation_height: 0,
-                    coinbase: false,
+                    creation_txnum: txnum,
                 },
             )
             .unwrap();
+        let _ = pos;
     }
-    // Schema v2 resolves an occurrence through the flat txid file, so the two
-    // synthetic transactions must exist there at txnum 1 and 2.
+    // The flat txid file must contain the three txnums of block 1.
     let tip = s.store.committed_tip().unwrap().unwrap();
     s.store
         .commit(
             batch,
             &IndexedTip {
-                height: tip.height,
-                block_hash: tip.block_hash,
+                height: 1,
+                block_hash: block1,
                 schema_version: tip.schema_version,
-                txnum: 3,
+                txnum: 4,
             },
-            &[middle, late],
+            &[Hash32::ZERO, middle, late],
         )
         .unwrap();
 

@@ -36,6 +36,13 @@ pub(crate) fn spawn_controller(
                 .is_some()
             {
                 tunables.apply_store(&store);
+                if let Ok(Some(raw)) = store.get_meta("avg_block_bytes") {
+                    if raw.len() == 8 {
+                        let mut b = [0u8; 8];
+                        b.copy_from_slice(&raw);
+                        tunables.seed_avg_block_bytes(u64::from_be_bytes(b));
+                    }
+                }
             }
         })
         .unwrap_or_else(|e| {
@@ -57,7 +64,8 @@ pub(crate) fn cmd_index(cfg: &Config, chain: Chain) -> R<()> {
     eprintln!("[e-lite] machine plan: {}", plan.describe());
     let rotational = plan.data_disk.kind == tuning::DiskKind::Hdd;
     let tunables = Arc::new(Tunables::new_with_plan(cfg, rotational, Some(&plan)));
-    let store = open_store_with(cfg, chain, tunables.cache_mib(), tunables.background_jobs())?;
+    let store =
+        open_store_with_retry(cfg, chain, tunables.cache_mib(), tunables.background_jobs())?;
     tunables.apply_store(&store);
     warn_if_disk_low(cfg, chain);
     let core = core_client(cfg, chain)?;
@@ -207,6 +215,18 @@ pub(crate) fn reload_hot(
                 || new.server.tls_cert != old.server.tls_cert
                 || new.server.tls_key != old.server.tls_key
                 || new.index.write_buffer_mib != old.index.write_buffer_mib
+                || new.index.write_buffers != old.index.write_buffers
+                || new.index.compression != old.index.compression
+                || new.index.level0_trigger != old.index.level0_trigger
+                || new.index.level_multiplier != old.index.level_multiplier
+                || new.index.target_file_size_mib != old.index.target_file_size_mib
+                || new.index.max_bytes_for_level_base_mib != old.index.max_bytes_for_level_base_mib
+                || new.index.compaction_style != old.index.compaction_style
+                || new.index.universal_max_size_amp_percent
+                    != old.index.universal_max_size_amp_percent
+                || new.index.compaction_rate_mib != old.index.compaction_rate_mib
+                || new.index.bytes_per_sync_mib != old.index.bytes_per_sync_mib
+                || new.index.compaction_gate != old.index.compaction_gate
                 || new.index.milestone_blocks != old.index.milestone_blocks
                 || new.index.milestone_seconds != old.index.milestone_seconds
                 || new.pruning.max_core_lag_blocks != old.pruning.max_core_lag_blocks
@@ -216,8 +236,9 @@ pub(crate) fn reload_hot(
             {
                 eprintln!(
                     "[e-lite] reload: cold fields changed (prune_mib, block_source, \
-                     reorg_window, data_dir, server listeners/TLS, write buffers, \
-                     milestones, lag limits); restart required"
+                     reorg_window, data_dir, server listeners/TLS, RocksDB layout \
+                     (write buffers, compression, compaction geometry/gate), milestones, \
+                     lag limits); restart required"
                 );
             }
             eprintln!(

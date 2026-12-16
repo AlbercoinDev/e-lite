@@ -175,19 +175,15 @@ impl Shared {
     }
 
     fn db_bytes_cached(&self) -> u64 {
+        // The breakdown is O(1) now (top-level files plus a RocksDB property),
+        // so there is no TTL: a cached value only reports a stale size right
+        // after a flush or a compaction.
+        let bytes = self.store.disk_usage_fast_bytes();
         if let Ok(mut cache) = self.db_bytes.lock() {
-            let fresh = cache
-                .at
-                .map(|at| at.elapsed() < Duration::from_secs(60))
-                .unwrap_or(false);
-            if !fresh {
-                cache.bytes = self.store.disk_usage_bytes();
-                cache.at = Some(Instant::now());
-            }
-            cache.bytes
-        } else {
-            0
+            cache.bytes = bytes;
+            cache.at = Some(Instant::now());
         }
+        bytes
     }
 
     fn disk_breakdown(&self) -> (u64, u64, u64, u64, u64) {
@@ -205,6 +201,9 @@ impl Shared {
         };
         let snapshots = top_level_snapshot_bytes(&self.data_dir);
         let cache_on_data = self.resolver.cache_dir().starts_with(&self.data_dir);
+        // `db_bytes` covers the top-level files (txids, log, snapshots, SSTs)
+        // but skips subdirectories; the cache lives in one and is added here.
+        let total = total.saturating_add(if cache_on_data { cache } else { 0 });
         let index =
             total.saturating_sub(txids + log + snapshots + if cache_on_data { cache } else { 0 });
         (index, txids, cache, log, snapshots)
