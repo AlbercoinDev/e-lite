@@ -136,6 +136,42 @@ compaction; no configuration gets past ~2.1 MB/s of chain per second on it.
 - **More prefetch**: bulk already runs with prefetch 0; the waits are the
   device's latency, not a lack of requests.
 
+
+## Measured outcomes of the compaction experiments (2026-12-16)
+
+Same host and SATA disk, schema v3, 60-minute A/B windows with the sampler
+(`write_bytes` from `/proc/<e-lite>/io`, `db_bytes` from `status`, cumulative
+`rocksdb.stall.micros` from the daemon LOG). `MiB/GB` is MiB written per net GiB
+of index growth (write amplification × 1024); `stall/min` is seconds of
+RocksDB write stall per minute. Windows are sequential and Core's IBD activity
+varies between them (when Core is downloading the same disk is shared), so
+tx/s is compared within the criterion, not as proof of a kernel-level effect.
+
+| Configuration (base flags: zstd, jobs 6, write_buffer 2048 MiB, bytes_per_sync 8 MiB, prune 8/2, io_priority 7, defaults 4/10/512/256 otherwise) | Window | tx/s | b/s | MiB written / GB net (WA) | stall/min | L0 max | pending max | Verdict |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| **Baseline** (23:29–00:29 UTC; progress 60 min, sampler 32.7 min) | 60 min | 6,728 | 3.27 | 16,823 (16.4×) | 16.3 | 34 | 6.47 GB | reference |
+| `index.max_bytes_for_level_base_mib=2048` | 58.5 min | 5,966 | 2.80 | 25,848 (25.2×) | 3.3 | 42 | 5.38 GB | reverted: −11 % tx/s, +54 % bytes/GB |
+| `index.level0_trigger=6` (after reverting base to 512 MiB) | 58.5 min | 3,221 | 1.56 | 83,088 (81.1×) | 21.6 | 40 | 19.32 GB | reverted: −52 % tx/s, WA ×5 |
+| **`index.compaction_style=universal`** + zstd | 59.7 min | 4,637 | 2.26 | **11,402 (11.1×)** | **10.0** | 23 | **0** | **kept**: −32 % bytes/GB, fewer stalls; peak 15-min window 6,708 tx/s |
+| universal + `index.compression=lz4` (upper levels; bottommost zstd) | 56.7 min | 3,248 | 1.47 | 109,602 (107×) | 25.6 | 19 | 0 | reverted: −30 % tx/s vs universal+zstd, +×2.6 stalls |
+
+Conclusions:
+
+- **Universal compaction is the lever on write amplification**: `pending` stayed
+  at 0 for the whole window and bytes written per net GB fell by 32 %, with
+  fewer stalls than the leveled baseline. The cost is read/space amplification,
+  visible as a higher `iowait` share while Core is also using the disk.
+- **Raising `level0_trigger` or `max_bytes_for_level_base` is negative** on
+  this single disk: both re-leveling storms and the resulting compaction
+  churn cost more than the reduced number of L0 files saves.
+- **Zstd stays**: switching the upper levels to LZ4 did not help a disk-bound
+  pipeline (CPU stayed mostly idle on `iowait`), cut tx/s and multiplied stalls
+  and bytes written per net GB.
+- The configuration left running is `index.compaction_style=universal` with
+  zstd, `index.background_jobs=6`, `index.write_buffer_mib=2048`,
+  `index.bytes_per_sync_mib=8` and the default leveled geometry values
+  (4/10/512/256) unused under universal except as documented knobs.
+
 ## Reproducing
 
 ```bash
